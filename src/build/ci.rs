@@ -19,18 +19,25 @@ pub struct Pending<'a> {
     workflow: &'a str,
     event: &'static str,
     artifacts: Option<&'a [ArtifactMap]>,
+    reruns: u32,
 }
 
 /// `github-tag-push`: the tag push already started it.
-pub fn tag_push(workflow: &str) -> Pending<'_> {
-    Pending { workflow, event: "push", artifacts: None }
+pub fn tag_push(workflow: &str, reruns: u32) -> Pending<'_> {
+    Pending { workflow, event: "push", artifacts: None, reruns }
 }
 
 /// `github-dispatch`: start it against the -pre tag.
-pub fn dispatch<'a>(ctx: &Ctx, workflow: &'a str, artifacts: &'a [ArtifactMap], sha: &str) -> Result<Pending<'a>> {
+pub fn dispatch<'a>(
+    ctx: &Ctx,
+    workflow: &'a str,
+    artifacts: &'a [ArtifactMap],
+    reruns: u32,
+    sha: &str,
+) -> Result<Pending<'a>> {
     println!("Triggering {workflow} at {} (commit {})…", ctx.pre_tag, git::short(sha));
     ctx.run("gh", &["workflow", "run", workflow, "--ref", &ctx.pre_tag])?;
-    Ok(Pending { workflow, event: "workflow_dispatch", artifacts: Some(artifacts) })
+    Ok(Pending { workflow, event: "workflow_dispatch", artifacts: Some(artifacts), reruns })
 }
 
 /// Wait for the run of `p` for commit `sha`, started at or after `since`,
@@ -39,7 +46,7 @@ pub fn finish(ctx: &Ctx, p: Pending, sha: &str, since: &str, work: &Path, assets
     println!("Waiting for the {} run to appear…", p.workflow);
     let run_id = gh::find_run(p.workflow, p.event, sha, since)?;
     println!("Found run {run_id} — waiting for it to finish…");
-    gh::watch(run_id, &ctx.pre_tag)?;
+    gh::watch(run_id, &ctx.pre_tag, p.reruns)?;
 
     let Some(artifacts) = p.artifacts else {
         return Ok(vec![]);
