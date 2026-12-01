@@ -203,6 +203,12 @@ build:
     assets: ["build/distributions/*.zip"]
 ```
 
+When a CI run fails, `release` re-runs its failed jobs (`gh run rerun
+--failed`; the jobs that passed keep their artifacts) up to `reruns` times
+(default 2, on `github-dispatch` and `github-tag-push`), so a download that
+failed for a moment does not cost the whole run. A cancelled run is never
+re-run.
+
 A `github-dispatch` workflow must already exist on the main branch: GitHub
 only dispatches workflows whose file is on the default branch. `release`
 checks this before pushing the `-pre` tag. A new workflow therefore goes to

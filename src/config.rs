@@ -265,6 +265,10 @@ pub struct ExtraAsset {
     pub name: String,
 }
 
+fn default_reruns() -> u32 {
+    2
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum BuildStep {
@@ -276,12 +280,20 @@ pub enum BuildStep {
     },
     /// CI workflow triggered by pushing the -pre tag; it publishes the GitHub
     /// pre-release itself. This tool only waits for it.
-    GithubTagPush { workflow: String },
+    GithubTagPush {
+        workflow: String,
+        #[serde(default = "default_reruns")]
+        reruns: u32,
+    },
     /// CI workflow started via workflow_dispatch against the -pre tag; its
     /// artifacts are downloaded, renamed and uploaded by this tool.
     GithubDispatch {
         workflow: String,
         artifacts: Vec<ArtifactMap>,
+        /// How often the run's failed jobs are re-run before the build
+        /// fails: most CI failures are a download that failed for a moment.
+        #[serde(default = "default_reruns")]
+        reruns: u32,
     },
     /// Local Xcode archive → Developer ID export → DMG → notarize + staple.
     XcodeDmg(XcodeDmg),

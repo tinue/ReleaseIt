@@ -108,17 +108,88 @@ pub fn find_run(workflow: &str, event: &str, sha: &str, since: &str) -> Result<u
     );
 }
 
-pub fn watch(run_id: u64, what: &str) -> Result<()> {
-    let id = run_id.to_string();
-    // 30 s, not gh's default 3 s: a CI run takes minutes, and a long queue
-    // would otherwise spend a large share of the hourly API quota.
-    if sh::run("gh", &["run", "watch", &id, "--exit-status", "--interval", "30"]).is_err() {
-        bail!(
-            "CI run {run_id} for {what} failed.\n  View logs:   gh run view {run_id} --log-failed\n  \
-             Fix the problem, then re-run `release` to re-cut the pre-release."
-        );
+#[derive(Debug, Deserialize)]
+struct Job {
+    name: String,
+    conclusion: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunState {
+    status: String,
+    conclusion: Option<String>,
+    jobs: Vec<Job>,
+}
+
+fn run_state(id: &str) -> Option<RunState> {
+    let json = sh::try_capture("gh", &["run", "view", id, "--json", "status,conclusion,jobs"])?;
+    serde_json::from_str(&json).ok()
+}
+
+/// What `watch` does after a run ended without success.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AfterFailure {
+    /// Re-run these failed jobs.
+    Rerun(Vec<String>),
+    GiveUp,
+}
+
+/// A cancelled run was stopped on purpose, so it is never re-run; otherwise
+/// the failed jobs are, while re-runs are left. GitHub's `--failed` also
+/// re-runs the jobs a failed one cancelled (fail-fast) and its dependents.
+pub fn after_failure(run_conclusion: Option<&str>, jobs: &[(String, Option<String>)], reruns_left: u32) -> AfterFailure {
+    if reruns_left == 0 || run_conclusion == Some("cancelled") {
+        return AfterFailure::GiveUp;
     }
-    Ok(())
+    let failed: Vec<String> = jobs
+        .iter()
+        .filter(|(_, c)| matches!(c.as_deref(), Some("failure" | "timed_out" | "startup_failure")))
+        .map(|(n, _)| n.clone())
+        .collect();
+    if failed.is_empty() { AfterFailure::GiveUp } else { AfterFailure::Rerun(failed) }
+}
+
+/// Wait for the run; when it fails, re-run its failed jobs up to `reruns`
+/// times (the jobs that passed keep their artifacts) before giving up.
+pub fn watch(run_id: u64, what: &str, reruns: u32) -> Result<()> {
+    let id = run_id.to_string();
+    let mut left = reruns;
+    loop {
+        // 30 s, not gh's default 3 s: a CI run takes minutes, and a long
+        // queue would otherwise spend a large share of the hourly API quota.
+        if sh::run("gh", &["run", "watch", &id, "--exit-status", "--interval", "30"]).is_ok() {
+            return Ok(());
+        }
+        let state = run_state(&id);
+        let jobs: Vec<(String, Option<String>)> = state
+            .as_ref()
+            .map(|s| s.jobs.iter().map(|j| (j.name.clone(), j.conclusion.clone())).collect())
+            .unwrap_or_default();
+        let conclusion = state.as_ref().and_then(|s| s.conclusion.as_deref());
+        match after_failure(conclusion, &jobs, left) {
+            AfterFailure::Rerun(failed) => {
+                left -= 1;
+                println!(
+                    "CI run {run_id} failed in: {}. Re-running the failed jobs ({left} more re-run{} after this)…",
+                    failed.join(", "),
+                    if left == 1 { "" } else { "s" }
+                );
+                sh::run("gh", &["run", "rerun", &id, "--failed"])?;
+                // Until GitHub shows the new attempt, `gh run watch` would
+                // report the finished one again.
+                for _ in 0..30 {
+                    if run_state(&id).is_some_and(|s| s.status != "completed") {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+            AfterFailure::GiveUp => bail!(
+                "CI run {run_id} for {what} failed.\n  View logs:   gh run view {run_id} --log-failed\n  \
+                 Fix the problem, then re-run `release` to re-cut the pre-release."
+            ),
+        }
+    }
 }
 
 pub fn download(run_id: u64, dir: &Path) -> Result<()> {
@@ -130,6 +201,42 @@ pub fn stale_assets(published: &[String], uploaded: &[&str]) -> Vec<String> {
     let names: Vec<&str> =
         uploaded.iter().map(|p| std::path::Path::new(p).file_name().and_then(|f| f.to_str()).unwrap_or(p)).collect();
     published.iter().filter(|n| !names.contains(&n.as_str())).cloned().collect()
+}
+
+#[cfg(test)]
+mod rerun_tests {
+    use super::{AfterFailure, after_failure};
+
+    fn jobs(list: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+        list.iter().map(|(n, c)| (n.to_string(), Some(c.to_string()))).collect()
+    }
+
+    #[test]
+    fn failed_jobs_are_rerun_while_reruns_are_left() {
+        let j = jobs(&[("linux", "success"), ("windows", "failure"), ("mac", "timed_out")]);
+        assert_eq!(
+            after_failure(Some("failure"), &j, 2),
+            AfterFailure::Rerun(vec!["windows".into(), "mac".into()])
+        );
+    }
+
+    #[test]
+    fn no_rerun_when_none_are_left() {
+        let j = jobs(&[("windows", "failure")]);
+        assert_eq!(after_failure(Some("failure"), &j, 0), AfterFailure::GiveUp);
+    }
+
+    #[test]
+    fn a_cancelled_run_is_not_rerun() {
+        let j = jobs(&[("windows", "cancelled"), ("linux", "failure")]);
+        assert_eq!(after_failure(Some("cancelled"), &j, 2), AfterFailure::GiveUp);
+    }
+
+    #[test]
+    fn nothing_to_rerun_without_a_failed_job() {
+        let j = jobs(&[("linux", "success"), ("mac", "cancelled")]);
+        assert_eq!(after_failure(Some("failure"), &j, 2), AfterFailure::GiveUp);
+    }
 }
 
 #[cfg(test)]

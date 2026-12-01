@@ -33,11 +33,18 @@ pub fn describe(ctx: &Ctx) -> Vec<String> {
             BuildStep::Commands { run, assets } => {
                 format!("run {} command(s) locally, collect {}", run.len(), assets.join(", "))
             }
-            BuildStep::GithubTagPush { workflow } => {
-                format!("wait for {workflow} (triggered by the {} tag push; it publishes the pre-release)", ctx.pre_tag)
+            BuildStep::GithubTagPush { workflow, reruns } => {
+                format!(
+                    "wait for {workflow} (triggered by the {} tag push; it publishes the pre-release), re-run failed jobs up to {reruns}×",
+                    ctx.pre_tag
+                )
             }
-            BuildStep::GithubDispatch { workflow, artifacts } => {
-                format!("dispatch {workflow} at {}, wait, download {} artifact(s)", ctx.pre_tag, artifacts.len())
+            BuildStep::GithubDispatch { workflow, artifacts, reruns } => {
+                format!(
+                    "dispatch {workflow} at {}, wait (re-run failed jobs up to {reruns}×), download {} artifact(s)",
+                    ctx.pre_tag,
+                    artifacts.len()
+                )
             }
             BuildStep::XcodeDmg(x) => {
                 format!("archive {} locally → Developer ID export → DMG → notarize + staple", x.scheme)
@@ -62,9 +69,9 @@ pub fn run(ctx: &Ctx, phase: Phase, since: &str, work: &Path) -> Result<Vec<Path
     let sha = if phase == Phase::Pre { crate::git::head()? } else { String::new() };
     for step in steps.iter().filter(|_| phase == Phase::Pre) {
         match step {
-            BuildStep::GithubTagPush { workflow } => pending.push(ci::tag_push(workflow)),
-            BuildStep::GithubDispatch { workflow, artifacts } => {
-                pending.push(ci::dispatch(ctx, workflow, artifacts, &sha)?)
+            BuildStep::GithubTagPush { workflow, reruns } => pending.push(ci::tag_push(workflow, *reruns)),
+            BuildStep::GithubDispatch { workflow, artifacts, reruns } => {
+                pending.push(ci::dispatch(ctx, workflow, artifacts, *reruns, &sha)?)
             }
             BuildStep::Commands { .. } | BuildStep::XcodeDmg(_) => {}
         }
