@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.3.0] - work in progress
+## [0.3.0] - 2026-12-02
 
 - **A CI run GitHub can't report on yet is asked for again**: when `gh run watch` fails and GitHub doesn't show the run as finished (a 404 for a run it just started), `release` asks again for about 2 minutes instead of stopping.
 - **`release --attach <run>`**: finishes a pre-release with a CI run started earlier, given by number or URL, for a `release` that stopped while waiting for CI: waits for the run, collects its artifacts, runs the local build steps and publishes, without moving the `-pre` tag or dispatching again. The run must have built the commit the `-pre` tag points at.
