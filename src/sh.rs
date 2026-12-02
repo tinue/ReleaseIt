@@ -127,6 +127,17 @@ pub fn enter_repo_root(dir: Option<&Path>) -> Result<PathBuf> {
     Ok(root)
 }
 
+/// The paths matching the glob `pattern`.
+pub fn glob(pattern: &Path) -> Result<Vec<PathBuf>> {
+    Ok(glob::glob(path_str(pattern)?)?.collect::<Result<_, _>>()?)
+}
+
+/// chmod 755.
+pub fn make_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?)
+}
+
 /// A path as `&str`, for command-line arguments.
 pub fn path_str(p: &Path) -> Result<&str> {
     p.to_str().with_context(|| format!("non-UTF-8 path: {}", p.display()))

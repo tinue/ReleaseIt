@@ -16,10 +16,10 @@ case "$1 $2" in
   "release view")
     f="$GH_STATE/$3.json"; [ -f "$f" ] || exit 1; cat "$f" ;;
   "release create")
-    tag="$3"; shift 3; n=0
-    while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do n=$((n+1)); shift; done
+    tag="$3"; shift 3; assets=""
+    while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do assets="$assets${assets:+,}{\"name\":\"$(basename "$1")\"}"; shift; done
     pre=false; for a in "$@"; do [ "$a" = "--prerelease" ] && pre=true; done
-    echo "{\"isPrerelease\":$pre,\"isDraft\":false,\"assets\":[$(seq 1 $n | paste -sd, -)],\"url\":\"https://x/$tag\"}" > "$GH_STATE/$tag.json" ;;
+    echo "{\"isPrerelease\":$pre,\"isDraft\":false,\"assets\":[$assets],\"url\":\"https://x/$tag\"}" > "$GH_STATE/$tag.json" ;;
   "release edit")
     tag="$3"; shift 3; new="$tag"; pre=""
     while [ $# -gt 0 ]; do
@@ -37,7 +37,14 @@ case "$1 $2" in
   "workflow view") if [ -e "$GH_STATE/no-workflow" ]; then exit 1; fi ;;
   "run list")
     echo "[{\"databaseId\":7,\"headSha\":\"old\",\"createdAt\":\"2000-01-01T00:00:00Z\"},{\"databaseId\":42,\"headSha\":\"$(git rev-parse HEAD)\",\"createdAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}]" ;;
-  "run watch") [ "$3" = 42 ] || [ "$3" = 43 ] ;;
+  "run watch")
+    # watch-404: GitHub doesn't know the run yet, once.
+    if [ -e "$GH_STATE/watch-404" ]; then rm "$GH_STATE/watch-404"; exit 1; fi
+    [ "$3" = 42 ] || [ "$3" = 43 ] ;;
+  "run view")
+    if [ -e "$GH_STATE/view-404" ]; then rm "$GH_STATE/view-404"; exit 1; fi
+    sha=$(cat "$GH_STATE/run-sha" 2>/dev/null || git rev-parse v0.1.0-pre)
+    echo "{\"headSha\":\"$sha\",\"workflowName\":\"Build\",\"event\":\"workflow_dispatch\",\"status\":\"in_progress\",\"url\":\"https://x/runs/$3\",\"conclusion\":null,\"jobs\":[]}" ;;
   "run download")
     mkdir -p "$5/app-linux" && echo elf > "$5/app-linux/App-0.1.0.AppImage" ;;
   *) echo "fake gh: unsupported: $*" >&2; exit 2 ;;
@@ -75,17 +82,23 @@ fn setup() -> Env {
     setup_with(DEFAULT_YAML)
 }
 
-fn setup_with(yaml: &str) -> Env {
-    let tmp = tempfile::tempdir().unwrap();
-    let remote = tmp.path().join("origin.git");
-    let work = tmp.path().join("work");
-    let gh = FakeGh::install(tmp.path(), FAKE_GH);
-
-    git(tmp.path(), &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()]);
-    git(tmp.path(), &["clone", "-q", remote.to_str().unwrap(), work.to_str().unwrap()]);
+/// A bare "origin" and a clone of it on an empty main, under `dir`, with
+/// the fake `gh`.
+fn init_repo(dir: &Path) -> (PathBuf, PathBuf, FakeGh) {
+    let remote = dir.join("origin.git");
+    let work = dir.join("work");
+    let gh = FakeGh::install(dir, FAKE_GH);
+    git(dir, &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()]);
+    git(dir, &["clone", "-q", remote.to_str().unwrap(), work.to_str().unwrap()]);
     git(&work, &["config", "user.email", "t@example.com"]);
     git(&work, &["config", "user.name", "Test"]);
     git(&work, &["checkout", "-q", "-b", "main"]);
+    (remote, work, gh)
+}
+
+fn setup_with(yaml: &str) -> Env {
+    let tmp = tempfile::tempdir().unwrap();
+    let (remote, work, gh) = init_repo(tmp.path());
     fs::write(work.join("README.md"), "x\n").unwrap();
     fs::write(work.join(".gitignore"), "dist/\n").unwrap();
     git(&work, &["add", "."]);
@@ -113,6 +126,13 @@ fn ok(env: &Env, args: &[&str]) -> String {
     let out = release(env, args);
     assert!(out.status.success(), "release {args:?} failed");
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Run `release`, which must fail; return its stderr.
+fn fails(env: &Env, args: &[&str]) -> String {
+    let out = release(env, args);
+    assert!(!out.status.success(), "release {args:?} succeeded");
+    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 fn gh_log(env: &Env) -> String {
@@ -145,7 +165,7 @@ fn full_cycle() {
     assert!(gh_log(&env).contains("release upload v0.1.0-pre"));
 
     // --release refuses while the entry is open.
-    assert!(!release(&env, &["--yes", "--release"]).status.success());
+    fails(&env, &["--yes", "--release"]);
 
     // --rc dates the entry, commits and pushes it.
     ok(&env, &["--yes", "--rc"]);
@@ -160,7 +180,7 @@ fn full_cycle() {
     assert_eq!(git(&env.remote, &["log", "-1", "--format=%s", "dev-0.1.0"]), "Reopen 0.1.0 CHANGELOG entry");
     assert_eq!(git(&env.remote, &["tag"]), "v0.1.0-pre");
     assert!(ok(&env, &["--yes", "--reopen"]).contains("already open"));
-    assert!(!release(&env, &["--yes", "--release"]).status.success());
+    fails(&env, &["--yes", "--release"]);
     ok(&env, &["--yes", "--rc"]);
 
     // Unstaged changes get stashed and restored.
@@ -189,11 +209,11 @@ fn full_cycle() {
 
     // The released version can't be reopened.
     git(&env.work, &["checkout", "-q", "dev-0.1.0"]);
-    assert!(!release(&env, &["--yes", "--reopen"]).status.success());
+    fails(&env, &["--yes", "--reopen"]);
     git(&env.work, &["checkout", "-q", "dev-0.1.1"]);
 
     // A second --next for the same version is refused.
-    assert!(!release(&env, &["--yes", "--next", "--version", "0.1.1"]).status.success());
+    fails(&env, &["--yes", "--next", "--version", "0.1.1"]);
 }
 
 #[test]
@@ -202,23 +222,17 @@ fn refuses_main_and_unpushed() {
     fs::write(env.work.join("x"), "1").unwrap();
     git(&env.work, &["add", "x"]);
     git(&env.work, &["commit", "-q", "-m", "unpushed"]);
-    let out = release(&env, &["--yes"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unpushed"));
+    assert!(fails(&env, &["--yes"]).contains("unpushed"));
 
     // Renamed dev branch still tracking the previous version's remote branch.
     git(&env.work, &["branch", "-m", "dev-0.2.0"]);
-    let out = release(&env, &["--yes"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("tracks 'origin/dev-0.1.0' instead of 'origin/dev-0.2.0'"));
+    assert!(fails(&env, &["--yes"]).contains("tracks 'origin/dev-0.1.0' instead of 'origin/dev-0.2.0'"));
 
     git(&env.work, &["checkout", "-q", "main"]);
     // main predates the release setup; give it the files untracked.
     fs::write(env.work.join("Cargo.toml"), "[package]\nversion = \"0.1.0\"\n").unwrap();
     fs::write(env.work.join("release.yaml"), "name: Demo\nversion: { preset: cargo }\n").unwrap();
-    let out = release(&env, &["--yes", "-C", env.work.to_str().unwrap()]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("development branch"));
+    assert!(fails(&env, &["--yes", "-C", env.work.to_str().unwrap()]).contains("development branch"));
 }
 
 #[test]
@@ -230,9 +244,7 @@ fn refuses_when_main_has_unmerged_commits() {
     git(&env.work, &["commit", "-q", "-m", "hotfix"]);
     git(&env.work, &["push", "-q", "origin", "main"]);
     git(&env.work, &["checkout", "-q", "dev-0.1.0"]);
-    let out = release(&env, &["--yes"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("fast-forward"));
+    assert!(fails(&env, &["--yes"]).contains("fast-forward"));
 }
 
 #[test]
@@ -268,7 +280,7 @@ build:
     assert!(!log.contains("run list"), "no search by commit when the dispatch gave the run");
     assert!(env.gh.state.join("v0.1.0-pre.json").exists());
     let json = fs::read_to_string(env.gh.state.join("v0.1.0-pre.json")).unwrap();
-    assert!(json.contains("[1,2,3]"), "{json}");
+    assert_eq!(json.matches("\"name\"").count(), 3, "{json}");
 }
 
 #[test]
@@ -293,6 +305,70 @@ build:
     assert!(env.gh.state.join("v0.1.0-pre.json").exists());
 }
 
+const DISPATCH_YAML: &str = r#"
+name: Demo
+version: { preset: cargo }
+changelog: { wip_marker: WIP }
+build:
+  - kind: commands
+    run: ["mkdir -p dist && echo bin > dist/demo.bin"]
+    assets: ["dist/*.bin"]
+  - kind: github-dispatch
+    workflow: build.yml
+    artifacts:
+      - { artifact: app-linux, file: "App-*.AppImage", as: Demo-linux.AppImage, executable: true }
+"#;
+
+// Calc-U-1403's run 46939646808: GitHub answered 404 for the jobs of the run
+// it had just reported starting.
+#[test]
+fn a_run_github_does_not_know_yet_is_asked_for_again() {
+    let env = setup_with(DISPATCH_YAML);
+    fs::write(env.gh.state.join("watch-404"), "").unwrap();
+    fs::write(env.gh.state.join("view-404"), "").unwrap();
+    let out = ok(&env, &["--yes"]);
+    assert!(out.contains("asking again"), "{out}");
+    let log = gh_log(&env);
+    assert_eq!(log.matches("run watch 43").count(), 2, "{log}");
+    assert!(!log.contains("run rerun"), "a run that didn't fail is not re-run: {log}");
+    assert!(env.gh.state.join("v0.1.0-pre.json").exists());
+}
+
+fn push_pre_tag(env: &Env) {
+    git(&env.work, &["tag", "-f", "v0.1.0-pre"]);
+    git(&env.work, &["push", "-q", "-f", "origin", "v0.1.0-pre"]);
+}
+
+#[test]
+fn attach_finishes_the_pre_release_with_the_given_run() {
+    let env = setup_with(DISPATCH_YAML);
+    push_pre_tag(&env);
+    ok(&env, &["--attach", "https://github.com/me/demo/actions/runs/43", "--yes"]);
+    let log = gh_log(&env);
+    assert!(!log.contains("workflow run"), "nothing dispatched: {log}");
+    assert!(log.contains("run watch 43"), "{log}");
+    let create_line = log.lines().find(|l| l.starts_with("release create")).expect("created");
+    for name in ["demo.bin", "Demo-linux.AppImage"] {
+        assert!(create_line.contains(name), "{name} missing: {create_line}");
+    }
+}
+
+#[test]
+fn attach_refuses_a_run_of_another_commit_or_checkout() {
+    let env = setup_with(DISPATCH_YAML);
+    assert!(fails(&env, &["--attach", "43", "--yes"]).contains("origin has no tag v0.1.0-pre"));
+
+    push_pre_tag(&env);
+    fs::write(env.gh.state.join("run-sha"), "0123456789abcdef").unwrap();
+    assert!(fails(&env, &["--attach", "43", "--yes"]).contains("built commit 0123456"));
+    fs::remove_file(env.gh.state.join("run-sha")).unwrap();
+
+    // The local step would build a commit the tag doesn't point at.
+    git(&env.work, &["commit", "-q", "--allow-empty", "-m", "later"]);
+    assert!(fails(&env, &["--attach", "43", "--yes"]).contains("Check out that commit first"));
+    assert!(!gh_log(&env).contains("release create"));
+}
+
 #[test]
 fn missing_artifact_publishes_nothing() {
     let env = setup_with(
@@ -307,9 +383,7 @@ build:
       - { artifact: app-windows, file: "*.exe", as: Demo.exe }
 "#,
     );
-    let out = release(&env, &["--yes"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("app-windows"));
+    assert!(fails(&env, &["--yes"]).contains("app-windows"));
     assert!(!gh_log(&env).contains("release create"));
 }
 
@@ -327,9 +401,7 @@ build:
 "#,
     );
     fs::write(env.gh.state.join("no-workflow"), "").unwrap();
-    let out = release(&env, &["--yes"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("isn't on the default branch"));
+    assert!(fails(&env, &["--yes"]).contains("isn't on the default branch"));
     assert!(git(&env.remote, &["tag", "-l"]).is_empty(), "no -pre tag pushed");
 }
 
@@ -392,9 +464,7 @@ build:
     assets: ["dist/*.bin"]
 "#,
     );
-    let out = release(&env, &["--yes"]);
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = fails(&env, &["--yes"]);
     assert!(err.contains("the release is published"), "{err}");
     assert!(env.gh.state.join("v0.1.0-pre.json").exists());
 }
@@ -476,14 +546,7 @@ build:
 #[test]
 fn trunk_cycle_in_a_product_directory() {
     let tmp = tempfile::tempdir().unwrap();
-    let remote = tmp.path().join("origin.git");
-    let work = tmp.path().join("work");
-    let gh = FakeGh::install(tmp.path(), FAKE_GH);
-    git(tmp.path(), &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()]);
-    git(tmp.path(), &["clone", "-q", remote.to_str().unwrap(), work.to_str().unwrap()]);
-    git(&work, &["config", "user.email", "t@example.com"]);
-    git(&work, &["config", "user.name", "Test"]);
-    git(&work, &["checkout", "-q", "-b", "main"]);
+    let (remote, work, gh) = init_repo(tmp.path());
     let p = work.join("products/p");
     fs::create_dir_all(&p).unwrap();
     fs::create_dir_all(work.join("products/q")).unwrap();

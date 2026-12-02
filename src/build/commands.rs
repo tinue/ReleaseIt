@@ -11,9 +11,7 @@ pub fn run(ctx: &Ctx, commands: &[String], globs: &[String]) -> Result<Vec<PathB
     }
     let mut assets = Vec::new();
     for g in globs {
-        let pattern = ctx.root.join(g);
-        let matches: Vec<PathBuf> = glob::glob(sh::path_str(&pattern)?)?
-            .collect::<Result<_, _>>()?;
+        let matches = sh::glob(&ctx.root.join(g))?;
         if matches.is_empty() {
             if ctx.dry_run {
                 println!("[dry-run] would collect {g}");

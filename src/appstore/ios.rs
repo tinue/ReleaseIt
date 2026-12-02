@@ -37,7 +37,6 @@ use std::time::SystemTime;
 /// it among the accepted values (checked 2026-11-07), and
 /// GET /v1/appAssetLibraryRefData gives its group, IPHONE_DUO_PROFILE, the
 /// outer (1398×2034) and inner (2007×2853) display sizes.
-/// File prefix, App Store display type, accepted pixel sizes.
 type ScreenshotSet = (&'static str, &'static str, &'static [(u32, u32)]);
 
 const SCREENSHOT_SETS: &[ScreenshotSet] = &[

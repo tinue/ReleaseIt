@@ -13,8 +13,15 @@ pub fn head() -> Result<String> {
     sh::capture("git", &["rev-parse", "HEAD"])
 }
 
-pub fn short_head() -> Result<String> {
-    sh::capture("git", &["rev-parse", "--short", "HEAD"])
+/// The commit `tag` points at on origin, or `None` if origin has no such tag.
+pub fn remote_tag_commit(tag: &str) -> Result<Option<String>> {
+    let plain = format!("refs/tags/{tag}");
+    let peeled = format!("{plain}^{{}}");
+    let out = sh::capture("git", &["ls-remote", "origin", &plain, &peeled])?;
+    let refs: Vec<(&str, &str)> = out.lines().filter_map(|l| l.split_once('\t')).collect();
+    // An annotated tag lists its commit as the peeled ref.
+    let pick = |name: &str| refs.iter().find(|(_, r)| *r == name).map(|(sha, _)| sha.to_string());
+    Ok(pick(&peeled).or_else(|| pick(&plain)))
 }
 
 /// A commit SHA shortened for display.
@@ -30,18 +37,14 @@ pub fn checkout_main_ff(ctx: &Ctx) -> Result<()> {
     ctx.run("git", &["merge", "--ff-only", &format!("origin/{main}")])
 }
 
-pub fn require_not_main(ctx: &Ctx, branch: &str, what: &str) -> Result<()> {
-    if branch == ctx.cfg.main_branch {
-        bail!("{what} must run from a development branch, not '{branch}'.");
-    }
-    Ok(())
-}
-
 /// The branch rule of `branching`: a dev branch (not main), or under trunk
 /// main or a maintenance branch.
 pub fn require_release_branch(ctx: &Ctx, branch: &str, what: &str) -> Result<()> {
     match ctx.cfg.branching {
-        Branching::Dev => require_not_main(ctx, branch, what),
+        Branching::Dev if branch == ctx.cfg.main_branch => {
+            bail!("{what} must run from a development branch, not '{branch}'.")
+        }
+        Branching::Dev => Ok(()),
         Branching::Trunk if ctx.cfg.is_trunk_release_branch(branch) => Ok(()),
         Branching::Trunk => bail!(
             "{what} must run from '{}' or a maintenance branch ({}), not '{branch}'.",
@@ -138,6 +141,10 @@ pub fn require_ff_into_main(ctx: &Ctx, branch: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub fn tag_exists(tag: &str) -> bool {
+    sh::succeeds("git", &["rev-parse", "-q", "--verify", &format!("refs/tags/{tag}")])
 }
 
 pub fn branch_exists_local(name: &str) -> bool {

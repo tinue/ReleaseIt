@@ -10,17 +10,22 @@ mod xcode_dmg;
 
 use crate::config::BuildStep;
 use crate::ctx::Ctx;
-use crate::{gh, sh};
+use crate::sh;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
+pub enum Phase<'a> {
     /// --build-only: local steps only, no notarization, no CI.
     BuildOnly,
     /// A real pre-release: everything, including notarization and CI.
-    Pre,
+    /// `since` is the UTC time (RFC 3339) just before the -pre tag was
+    /// pushed, used to tell this run's CI runs from older ones.
+    Pre { since: &'a str },
+    /// `release --attach`: a pre-release whose CI step isn't started: it is
+    /// the run with this ID.
+    Attach(u64),
 }
 
 /// One line per step, for the dry-run preview.
@@ -57,34 +62,30 @@ pub fn describe(ctx: &Ctx) -> Vec<String> {
     out
 }
 
-/// Run all build steps. `since` is the UTC time (RFC 3339) just before the
-/// -pre tag was pushed, used to tell this run's CI runs from older ones.
-pub fn run(ctx: &Ctx, phase: Phase, since: &str, work: &Path) -> Result<Vec<PathBuf>> {
+/// Run all build steps.
+pub fn run(ctx: &Ctx, phase: Phase, work: &Path) -> Result<Vec<PathBuf>> {
     let steps = &ctx.cfg.build;
     let assets_dir = work.join("assets");
     std::fs::create_dir_all(&assets_dir)?;
 
     // CI first, so it builds while the local steps run.
     let mut pending = Vec::new();
-    let sha = if phase == Phase::Pre { crate::git::head()? } else { String::new() };
-    for step in steps.iter().filter(|_| phase == Phase::Pre) {
-        match step {
-            BuildStep::GithubTagPush { workflow, reruns, no_rerun_steps } => {
-                pending.push(ci::tag_push(workflow, gh::Reruns { count: *reruns, never_in: no_rerun_steps }))
+    match phase {
+        Phase::BuildOnly => {}
+        Phase::Pre { since } => {
+            let sha = crate::git::head()?;
+            for step in steps.iter().filter_map(BuildStep::ci) {
+                pending.push(ci::start(ctx, step, &sha, since)?);
             }
-            BuildStep::GithubDispatch { workflow, artifacts, reruns, no_rerun_steps } => {
-                let reruns = gh::Reruns { count: *reruns, never_in: no_rerun_steps };
-                pending.push(ci::dispatch(ctx, workflow, artifacts, reruns, &sha)?)
-            }
-            BuildStep::Commands { .. } | BuildStep::XcodeDmg(_) => {}
         }
+        Phase::Attach(run_id) => pending.extend(steps.iter().filter_map(BuildStep::ci).map(|s| ci::attach(s, run_id))),
     }
 
     let mut assets = Vec::new();
     for step in steps {
         let result = match step {
             BuildStep::Commands { run, assets } => commands::run(ctx, run, assets),
-            BuildStep::XcodeDmg(x) => xcode_dmg::build(ctx, x, phase == Phase::Pre),
+            BuildStep::XcodeDmg(x) => xcode_dmg::build(ctx, x, phase != Phase::BuildOnly),
             BuildStep::GithubTagPush { .. } | BuildStep::GithubDispatch { .. } => continue,
         };
         match result {
@@ -97,10 +98,10 @@ pub fn run(ctx: &Ctx, phase: Phase, since: &str, work: &Path) -> Result<Vec<Path
     }
 
     for (i, p) in pending.into_iter().enumerate() {
-        assets.extend(ci::finish(ctx, p, &sha, since, &work.join(format!("ci-{i}")), &assets_dir)?);
+        assets.extend(ci::finish(ctx, p, &work.join(format!("ci-{i}")), &assets_dir)?);
     }
 
-    if phase == Phase::Pre {
+    if phase != Phase::BuildOnly {
         for e in &ctx.cfg.release.extra_assets {
             let out = assets_dir.join(&e.name);
             println!("Zipping {}…", e.zip.display());

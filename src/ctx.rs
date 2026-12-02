@@ -73,6 +73,15 @@ impl Ctx {
         self.root.join(&self.cfg.changelog.file)
     }
 
+    /// Write `text` to the CHANGELOG (`what` says what changed, for
+    /// --dry-run), commit it with `msg` and push.
+    pub fn commit_changelog(&self, text: &str, what: &str, msg: &str) -> Result<()> {
+        self.write_file(&self.changelog_path(), text, what)?;
+        self.run("git", &["add", sh::path_str(&self.cfg.changelog.file)?])?;
+        self.run("git", &["commit", "-m", msg])?;
+        self.run("git", &["push"])
+    }
+
     pub fn changelog_text(&self) -> Result<String> {
         let p = self.changelog_path();
         std::fs::read_to_string(&p).with_context(|| format!("{} not found", self.cfg.changelog.file.display()))

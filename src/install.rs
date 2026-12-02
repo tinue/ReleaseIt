@@ -218,8 +218,7 @@ fn install_binary(asset: &Path, b: &BinaryInstall, bin_dir: &Path, work: &Path) 
     let dst = bin_dir.join(name);
     let tmp = bin_dir.join(format!(".{name}.new"));
     std::fs::copy(&src, &tmp)?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    sh::make_executable(&tmp)?;
     // A rename, not a copy over the old file: a running copy keeps its inode.
     std::fs::rename(&tmp, &dst)?;
     println!("Installed {}", dst.display());

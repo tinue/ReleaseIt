@@ -7,6 +7,7 @@ use std::process::{Command, Output};
 
 pub struct FakeGh {
     pub state: PathBuf,
+    bin: PathBuf,
     path: String,
 }
 
@@ -14,14 +15,20 @@ impl FakeGh {
     /// Install `script` as `gh` under `dir`.
     pub fn install(dir: &Path, script: &str) -> Self {
         let (bin, state) = (dir.join("bin"), dir.join("gh"));
-        fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&state).unwrap();
-        let gh = bin.join("gh");
-        fs::write(&gh, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        FakeGh { state, path }
+        let gh = FakeGh { bin, state, path };
+        gh.add_tool("gh", script);
+        gh
+    }
+
+    /// Install `script` as another tool on the same PATH.
+    pub fn add_tool(&self, name: &str, script: &str) {
+        fs::create_dir_all(&self.bin).unwrap();
+        let tool = self.bin.join(name);
+        fs::write(&tool, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// Run `cmd` with this `gh` first on PATH; echo its output for failing tests.
