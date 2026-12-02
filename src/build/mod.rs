@@ -10,7 +10,7 @@ mod xcode_dmg;
 
 use crate::config::BuildStep;
 use crate::ctx::Ctx;
-use crate::sh;
+use crate::{gh, sh};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -33,13 +33,13 @@ pub fn describe(ctx: &Ctx) -> Vec<String> {
             BuildStep::Commands { run, assets } => {
                 format!("run {} command(s) locally, collect {}", run.len(), assets.join(", "))
             }
-            BuildStep::GithubTagPush { workflow, reruns } => {
+            BuildStep::GithubTagPush { workflow, reruns, .. } => {
                 format!(
                     "wait for {workflow} (triggered by the {} tag push; it publishes the pre-release), re-run failed jobs up to {reruns}×",
                     ctx.pre_tag
                 )
             }
-            BuildStep::GithubDispatch { workflow, artifacts, reruns } => {
+            BuildStep::GithubDispatch { workflow, artifacts, reruns, .. } => {
                 format!(
                     "dispatch {workflow} at {}, wait (re-run failed jobs up to {reruns}×), download {} artifact(s)",
                     ctx.pre_tag,
@@ -69,9 +69,12 @@ pub fn run(ctx: &Ctx, phase: Phase, since: &str, work: &Path) -> Result<Vec<Path
     let sha = if phase == Phase::Pre { crate::git::head()? } else { String::new() };
     for step in steps.iter().filter(|_| phase == Phase::Pre) {
         match step {
-            BuildStep::GithubTagPush { workflow, reruns } => pending.push(ci::tag_push(workflow, *reruns)),
-            BuildStep::GithubDispatch { workflow, artifacts, reruns } => {
-                pending.push(ci::dispatch(ctx, workflow, artifacts, *reruns, &sha)?)
+            BuildStep::GithubTagPush { workflow, reruns, no_rerun_steps } => {
+                pending.push(ci::tag_push(workflow, gh::Reruns { count: *reruns, never_in: no_rerun_steps }))
+            }
+            BuildStep::GithubDispatch { workflow, artifacts, reruns, no_rerun_steps } => {
+                let reruns = gh::Reruns { count: *reruns, never_in: no_rerun_steps };
+                pending.push(ci::dispatch(ctx, workflow, artifacts, reruns, &sha)?)
             }
             BuildStep::Commands { .. } | BuildStep::XcodeDmg(_) => {}
         }
