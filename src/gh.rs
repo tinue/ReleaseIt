@@ -12,13 +12,18 @@ use std::time::Duration;
 pub struct Release {
     pub is_prerelease: bool,
     pub is_draft: bool,
-    pub assets: Vec<serde_json::Value>,
+    pub assets: Vec<Asset>,
     pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Asset {
+    pub name: String,
 }
 
 impl Release {
     pub fn asset_names(&self) -> Vec<String> {
-        self.assets.iter().filter_map(|a| Some(a.get("name")?.as_str()?.to_owned())).collect()
+        self.assets.iter().map(|a| a.name.clone()).collect()
     }
 }
 
@@ -40,7 +45,7 @@ pub fn publish_pre(ctx: &Ctx, assets: &[&str]) -> Result<()> {
     let notes = ctx.notes_file()?;
     let notes_path = sh::path_str(notes.path())?;
     let title = format!("{} (pre-release)", ctx.cfg.title(&ctx.version));
-    if view(&ctx.pre_tag).is_some() {
+    if let Some(existing) = view(&ctx.pre_tag) {
         println!("Pre-release {} exists — updating…", ctx.pre_tag);
         ctx.run(
             "gh",
@@ -53,8 +58,9 @@ pub fn publish_pre(ctx: &Ctx, assets: &[&str]) -> Result<()> {
             ctx.run("gh", &args)?;
             // The pre-release holds exactly this build: an asset an earlier
             // run uploaded under another name would be offered (and
-            // installed) next to the new one.
-            for stale in stale_assets(&view(&ctx.pre_tag).map(|r| r.asset_names()).unwrap_or_default(), assets) {
+            // installed) next to the new one. `--clobber` only replaces, so
+            // those are the ones published before minus the ones uploaded.
+            for stale in stale_assets(&existing.asset_names(), assets) {
                 println!("Removing {stale} (not part of this build)…");
                 ctx.run("gh", &["release", "delete-asset", &ctx.pre_tag, &stale, "--yes"])?;
             }
@@ -143,6 +149,39 @@ struct RunState {
     status: String,
     conclusion: Option<String>,
     jobs: Vec<Job>,
+}
+
+/// What `release --attach` checks about the run it is given.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunInfo {
+    pub head_sha: String,
+    pub workflow_name: String,
+    pub event: String,
+    pub status: String,
+    pub url: String,
+}
+
+/// The run with ID `run_id`, asked a few times: GitHub can answer 404 for a
+/// run it just started.
+pub fn run_info(run_id: u64) -> Result<RunInfo> {
+    let id = run_id.to_string();
+    let args = ["run", "view", &id, "--json", "headSha,workflowName,event,status,url"];
+    let json = match asking_again(run_id, || sh::try_capture("gh", &args)) {
+        Some(json) => json,
+        // Once more, to show gh's own error.
+        None => sh::capture("gh", &args)?,
+    };
+    Ok(serde_json::from_str(&json)?)
+}
+
+/// The run ID in `arg`: a number, or a run URL as GitHub and `gh` show it.
+pub fn parse_run_id(arg: &str) -> Result<u64, String> {
+    arg.trim()
+        .parse()
+        .ok()
+        .or_else(|| dispatched_run_id(arg))
+        .ok_or_else(|| format!("'{arg}' is neither a run number nor a …/actions/runs/<number> URL"))
 }
 
 fn run_state(id: &str) -> Option<RunState> {
@@ -244,26 +283,64 @@ pub fn after_failure(
     AfterFailure::Rerun(failed.iter().map(|j| j.name.clone()).collect())
 }
 
+/// The pauses before asking GitHub again about a run it could not report on
+/// (a 404 for a run just started, a dropped connection): about 2 minutes.
+const LOOKUP_RETRY_SECS: [u64; 5] = [5, 10, 20, 30, 60];
+
+/// `ask` about run `run_id` until it answers, pausing `LOOKUP_RETRY_SECS`
+/// between tries; `None` when it never did.
+fn asking_again<T>(run_id: u64, mut ask: impl FnMut() -> Option<T>) -> Option<T> {
+    for secs in LOOKUP_RETRY_SECS {
+        if let Some(answer) = ask() {
+            return Some(answer);
+        }
+        println!("Could not get CI run {run_id} from GitHub; asking again in {secs} s…");
+        std::thread::sleep(Duration::from_secs(secs));
+    }
+    ask()
+}
+
+/// How a watched run ended.
+enum Ended {
+    Success,
+    Failed(RunState),
+}
+
 /// Wait for the run; when it fails for a passing reason, re-run its failed
 /// jobs up to `reruns.count` times (the jobs that passed keep their
-/// artifacts) before giving up.
+/// artifacts) before giving up. When GitHub can't tell about the run (it
+/// answers 404 for a run it just reported starting), ask again a few times.
 pub fn watch(run_id: u64, what: &str, reruns: Reruns) -> Result<()> {
     let id = run_id.to_string();
     let mut left = reruns.count;
     loop {
-        // 30 s, not gh's default 3 s: a CI run takes minutes, and a long
-        // queue would otherwise spend a large share of the hourly API quota.
-        if sh::run("gh", &["run", "watch", &id, "--exit-status", "--interval", "30"]).is_ok() {
-            return Ok(());
-        }
-        let state = run_state(&id);
-        let jobs: Vec<JobOutcome> =
-            state.as_ref().map(|s| s.jobs.iter().map(JobOutcome::from).collect()).unwrap_or_default();
-        let conclusion = state.as_ref().and_then(|s| s.conclusion.as_deref());
+        let ended = asking_again(run_id, || {
+            // 30 s, not gh's default 3 s: a CI run takes minutes, and a long
+            // queue would otherwise spend a large share of the hourly API quota.
+            if sh::run("gh", &["run", "watch", &id, "--exit-status", "--interval", "30"]).is_ok() {
+                return Some(Ended::Success);
+            }
+            // `gh run watch` also fails when it can't read the run: only a
+            // run GitHub shows as completed has failed.
+            run_state(&id).filter(|s| s.status == "completed").map(Ended::Failed)
+        });
+        let state = match ended {
+            Some(Ended::Success) => return Ok(()),
+            Some(Ended::Failed(state)) => state,
+            None => bail!(
+                "GitHub did not report on CI run {run_id} for {what} after {} tries.\n  \
+                 The run may well be going on:  gh run view {run_id}\n  \
+                 Finish this pre-release with it later:  release --attach {run_id}",
+                LOOKUP_RETRY_SECS.len() + 1
+            ),
+        };
+        let jobs: Vec<JobOutcome> = state.jobs.iter().map(JobOutcome::from).collect();
+        let conclusion = state.conclusion.as_deref();
         let give_up = |why: String| {
             anyhow::anyhow!(
                 "CI run {run_id} for {what} failed{why}.\n  View logs:   gh run view {run_id} --log-failed\n  \
-                 Fix the problem, then re-run `release` to re-cut the pre-release."
+                 Fix the problem, then re-run `release` to re-cut the pre-release,\n  \
+                 or re-run the run on GitHub and finish with:  release --attach {run_id}"
             )
         };
         match after_failure(conclusion, &jobs, reruns.never_in, left) {
@@ -438,6 +515,14 @@ mod stale_tests {
         let old = "Created workflow_dispatch event for build.yml at v1.2.0-pre\n\n\
                    To see runs for this workflow, try: gh run list --workflow=build.yml\n";
         assert_eq!(dispatched_run_id(old), None);
+    }
+
+    #[test]
+    fn an_attached_run_is_a_number_or_a_run_url() {
+        use super::parse_run_id;
+        assert_eq!(parse_run_id("46939646808"), Ok(46939646808));
+        assert_eq!(parse_run_id("https://github.com/me/app/actions/runs/46939646808/job/1"), Ok(46939646808));
+        assert!(parse_run_id("v0.1.0-pre").is_err());
     }
 
     #[test]

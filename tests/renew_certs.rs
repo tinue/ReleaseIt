@@ -80,9 +80,7 @@ impl Env {
     fn new(identities: &[&str]) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let gh = FakeGh::install(tmp.path(), FAKE_GH);
-        let op = tmp.path().join("bin/op");
-        fs::write(&op, FAKE_OP).unwrap();
-        assert!(Command::new("chmod").arg("+x").arg(&op).status().unwrap().success());
+        gh.add_tool("op", FAKE_OP);
         let op_state = tmp.path().join("op");
         fs::create_dir_all(&op_state).unwrap();
         let work = tmp.path().join("work");

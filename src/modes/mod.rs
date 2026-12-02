@@ -25,7 +25,7 @@ pub fn build_only(ctx: &Ctx) -> Result<()> {
         ctx.shell(c)?;
     }
     let work = tempfile::tempdir()?;
-    let assets = build::run(ctx, Phase::BuildOnly, "", work.path())?;
+    let assets = build::run(ctx, Phase::BuildOnly, work.path())?;
     if assets.is_empty() {
         println!("Done.  Build-only: checks passed.");
     } else {

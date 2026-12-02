@@ -12,7 +12,7 @@ use anyhow::{Result, bail};
 pub fn run(ctx: &Ctx) -> Result<()> {
     let branch = git::current_branch()?;
     git::require_release_branch(ctx, &branch, "--reopen")?;
-    if sh::succeeds("git", &["rev-parse", "-q", "--verify", &format!("refs/tags/{}", ctx.tag)]) {
+    if git::tag_exists(&ctx.tag) {
         bail!("{} is already released (tag '{}' exists). Nothing to reopen.", ctx.version, ctx.tag);
     }
     let _stash = StashGuard::acquire(ctx)?;
@@ -26,10 +26,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         return Ok(());
     };
     ctx.require_confirm(&format!("Reopen {file}'s {} entry ('- {wip}'), commit and push?", ctx.version))?;
-    ctx.write_file(&ctx.changelog_path(), &new, "reopened entry")?;
-    ctx.run("git", &["add", file])?;
-    ctx.run("git", &["commit", "-m", &format!("Reopen {} CHANGELOG entry", ctx.version)])?;
-    ctx.run("git", &["push"])?;
+    ctx.commit_changelog(&new, "reopened entry", &format!("Reopen {} CHANGELOG entry", ctx.version))?;
     println!("Done.  {file}'s {} entry is open again; `release --rc` dates it when you're ready.", ctx.version);
     Ok(())
 }

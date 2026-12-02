@@ -30,10 +30,7 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     // Under --dry-run the checkout above didn't happen, so this reads the
     // starting branch's version — close enough for a preview.
     let current = vf.read(&ctx.root)?;
-    let next = match version_override {
-        Some(v) => v.to_string(),
-        None => version::bump(&current, ctx.cfg.next.bump)?,
-    };
+    let next = next_version(ctx, &current, version_override)?;
     let branch = ctx.cfg.next.branch.replace("{version}", &next);
     if git::branch_exists_local(&branch) {
         bail!("branch '{branch}' already exists locally.");
@@ -45,14 +42,6 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     println!("Starting {next} on branch {branch} (from {main} @ {current})…");
     ctx.run("git", &["checkout", "-b", &branch])?;
 
-    if ctx.dry_run {
-        println!("[dry-run] would bump {} from {current} to {next}{}", vf.path.display(), vf.build_reset_note());
-    } else {
-        vf.write(&ctx.root, &current, &next)?;
-    }
-    for c in &ctx.cfg.next.after_bump {
-        ctx.shell(c)?;
-    }
     commit_bump(ctx, &vf, &current, &next, &format!("Bump version to {next}"))?;
     ctx.run("git", &["push", "-u", "origin", &branch])?;
 
@@ -69,8 +58,23 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn next_version(ctx: &Ctx, current: &str, version_override: Option<&str>) -> Result<String> {
+    match version_override {
+        Some(v) => Ok(v.to_string()),
+        None => version::bump(current, ctx.cfg.next.bump),
+    }
+}
+
 /// Bump the version file, run after_bump, open the CHANGELOG section, commit.
 fn commit_bump(ctx: &Ctx, vf: &VersionFile, current: &str, next: &str, msg: &str) -> Result<()> {
+    if ctx.dry_run {
+        println!("[dry-run] would bump {} from {current} to {next}{}", vf.path.display(), vf.build_reset_note());
+    } else {
+        vf.write(&ctx.root, current, next)?;
+    }
+    for c in &ctx.cfg.next.after_bump {
+        ctx.shell(c)?;
+    }
     let text = ctx.changelog_text()?;
     let new = changelog::insert_next(&text, &ctx.cfg.changelog, &ctx.cfg.tag_prefix, current, next)?;
     ctx.write_file(&ctx.changelog_path(), &new, &format!("new '## [{next}]' section"))?;
@@ -94,22 +98,11 @@ fn run_trunk(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
 
     let vf = VersionFile::new(&ctx.cfg.version)?;
     let current = vf.read(&ctx.root)?;
-    if !sh::succeeds("git", &["rev-parse", "-q", "--verify", &format!("refs/tags/{}", ctx.tag)]) {
+    if !git::tag_exists(&ctx.tag) {
         bail!("{current} is not released yet (no tag '{}'). Run `release --release` first.", ctx.tag);
     }
-    let next = match version_override {
-        Some(v) => v.to_string(),
-        None => version::bump(&current, ctx.cfg.next.bump)?,
-    };
+    let next = next_version(ctx, &current, version_override)?;
     println!("Starting {next} on {branch} (after {current})…");
-    if ctx.dry_run {
-        println!("[dry-run] would bump {} from {current} to {next}{}", vf.path.display(), vf.build_reset_note());
-    } else {
-        vf.write(&ctx.root, &current, &next)?;
-    }
-    for c in &ctx.cfg.next.after_bump {
-        ctx.shell(c)?;
-    }
     // Several products share this branch: the message names the product.
     commit_bump(ctx, &vf, &current, &next, &format!("Bump {} version to {next}", ctx.cfg.name))?;
     ctx.run("git", &["push"])?;

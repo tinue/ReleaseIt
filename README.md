@@ -38,6 +38,7 @@ release --reopen        undo --rc: the CHANGELOG entry is open again
 release --release       promote vX.Y.Z-pre to vX.Y.Z in place
 release --next          start the next cycle: cut dev-X.Y.Z from main, bump the version
 release --build-only    checks + local build steps only (no git, GitHub or notarization)
+release --attach RUN    finish the pre-release with CI run RUN, started earlier
 release ios             iOS TestFlight upload            (projects with an appstore: section)
 release ios --release   App Store Connect version setup
 ```
@@ -54,6 +55,15 @@ started there.
    with `-f` on every re-cut), runs the build steps and publishes all assets to
    the GitHub pre-release of that tag. A re-cut replaces the assets: one an
    earlier run uploaded and this build does not have is removed.
+   When GitHub can't report on the CI run (it can answer 404 for a run it just
+   started), `release` asks again for about 2 minutes before it stops.
+   **`release --attach <run>`** (a run number or URL) finishes a pre-release
+   whose `release` stopped after starting CI: it waits for that run (re-running
+   failed jobs as usual), collects its artifacts, runs the local build steps
+   and publishes, without moving the tag, dispatching or running the checks.
+   The run must have built the commit the `-pre` tag points at on origin, the
+   config must have exactly one CI step, and with local steps the checkout must
+   be at that commit.
 2. **`release --rc`**: the same, but first replaces the open header
    (`## [X.Y.Z] - <wip_marker>` or a bare `## [X.Y.Z]`) with today's date,
    commits and pushes. A date already there is never overwritten.

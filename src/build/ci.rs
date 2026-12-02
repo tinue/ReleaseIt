@@ -9,60 +9,68 @@
 //! file (.AppImage, signed/notarized/stapled .dmg, installer .exe) — copied
 //! and renamed, never zipped (zipping a .dmg would strip its stapled ticket).
 
-use crate::config::ArtifactMap;
+use crate::config::CiStep;
 use crate::ctx::Ctx;
 use crate::{gh, git, sh};
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
+/// A CI step whose run is going on.
 pub struct Pending<'a> {
-    workflow: &'a str,
-    event: &'static str,
-    artifacts: Option<&'a [ArtifactMap]>,
-    reruns: gh::Reruns<'a>,
-    /// The run `gh workflow run` reported starting, when it did.
-    run_id: Option<u64>,
+    step: CiStep<'a>,
+    run: Run,
 }
 
-/// `github-tag-push`: the tag push already started it.
-pub fn tag_push<'a>(workflow: &'a str, reruns: gh::Reruns<'a>) -> Pending<'a> {
-    Pending { workflow, event: "push", artifacts: None, reruns, run_id: None }
+enum Run {
+    /// The run's ID: the one `gh workflow run` reported starting, or the one
+    /// `release --attach` names.
+    Known(u64),
+    /// Not known: the run for commit `sha` started at or after `since`.
+    Find { sha: String, since: String },
 }
 
-/// `github-dispatch`: start it against the -pre tag. Recent `gh` prints the
-/// URL of the run it started; we keep its ID so `finish` waits on that run
-/// instead of searching for it by commit.
-pub fn dispatch<'a>(
-    ctx: &Ctx,
-    workflow: &'a str,
-    artifacts: &'a [ArtifactMap],
-    reruns: gh::Reruns<'a>,
-    sha: &str,
-) -> Result<Pending<'a>> {
-    println!("Triggering {workflow} at {} (commit {})…", ctx.pre_tag, git::short(sha));
-    let out = ctx.run_output("gh", &["workflow", "run", workflow, "--ref", &ctx.pre_tag])?;
-    let run_id = gh::dispatched_run_id(&out);
-    Ok(Pending { workflow, event: "workflow_dispatch", artifacts: Some(artifacts), reruns, run_id })
+/// Start `step` for the -pre tag at commit `sha`: dispatch it (a tag-push
+/// workflow was started by the push). Recent `gh` prints the URL of the run
+/// it dispatched; we keep its ID so `finish` waits on that run instead of
+/// searching for it by commit.
+pub fn start<'a>(ctx: &Ctx, step: CiStep<'a>, sha: &str, since: &str) -> Result<Pending<'a>> {
+    let mut reported = None;
+    if step.event == "workflow_dispatch" {
+        println!("Triggering {} at {} (commit {})…", step.workflow, ctx.pre_tag, git::short(sha));
+        let out = ctx.run_output("gh", &["workflow", "run", step.workflow, "--ref", &ctx.pre_tag])?;
+        reported = gh::dispatched_run_id(&out);
+    }
+    let run = match reported {
+        Some(id) => Run::Known(id),
+        None => Run::Find { sha: sha.to_owned(), since: since.to_owned() },
+    };
+    Ok(Pending { step, run })
 }
 
-/// Wait for the run of `p` — the one the dispatch reported, or else the one
-/// for commit `sha` started at or after `since` — and collect its artifacts.
-pub fn finish(ctx: &Ctx, p: Pending, sha: &str, since: &str, work: &Path, assets_dir: &Path) -> Result<Vec<PathBuf>> {
-    let run_id = match p.run_id {
-        Some(id) => {
-            println!("Waiting for {} run {id} to finish…", p.workflow);
+/// `release --attach`: `step`'s run is `run_id`, started earlier.
+pub fn attach(step: CiStep<'_>, run_id: u64) -> Pending<'_> {
+    Pending { step, run: Run::Known(run_id) }
+}
+
+/// Wait for the run of `p` and collect its artifacts.
+pub fn finish(ctx: &Ctx, p: Pending, work: &Path, assets_dir: &Path) -> Result<Vec<PathBuf>> {
+    let workflow = p.step.workflow;
+    let run_id = match p.run {
+        Run::Known(id) => {
+            println!("Waiting for {workflow} run {id} to finish…");
             id
         }
-        None => {
-            println!("Waiting for the {} run to appear…", p.workflow);
-            let id = gh::find_run(p.workflow, p.event, sha, since)?;
+        Run::Find { sha, since } => {
+            println!("Waiting for the {workflow} run to appear…");
+            let id = gh::find_run(workflow, p.step.event, &sha, &since)?;
             println!("Found run {id} — waiting for it to finish…");
             id
         }
     };
-    gh::watch(run_id, &ctx.pre_tag, p.reruns)?;
+    let reruns = gh::Reruns { count: p.step.reruns, never_in: p.step.no_rerun_steps };
+    gh::watch(run_id, &ctx.pre_tag, reruns)?;
 
-    let Some(artifacts) = p.artifacts else {
+    let Some(artifacts) = p.step.artifacts else {
         return Ok(vec![]);
     };
     println!("Downloading artifacts from run {run_id}…");
@@ -73,17 +81,14 @@ pub fn finish(ctx: &Ctx, p: Pending, sha: &str, since: &str, work: &Path, assets
         if !dir.is_dir() {
             bail!("expected artifact '{}' not found in run {run_id}", a.artifact);
         }
-        let pattern = dir.join(&a.file);
-        let matches: Vec<PathBuf> = glob::glob(sh::path_str(&pattern)?)?
-            .collect::<Result<_, _>>()?;
+        let matches = sh::glob(&dir.join(&a.file))?;
         let [src] = matches.as_slice() else {
             bail!("artifact '{}': '{}' matched {} files, expected exactly 1", a.artifact, a.file, matches.len());
         };
         let dest = assets_dir.join(&a.name);
         std::fs::copy(src, &dest)?;
         if a.executable {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+            sh::make_executable(&dest)?;
         }
         println!("  packaged {}", a.name);
         out.push(dest);

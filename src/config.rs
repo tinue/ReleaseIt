@@ -311,6 +311,42 @@ pub enum BuildStep {
     XcodeDmg(XcodeDmg),
 }
 
+/// What the two CI step kinds have in common.
+#[derive(Debug, Clone, Copy)]
+pub struct CiStep<'a> {
+    pub workflow: &'a str,
+    /// The event that starts the workflow's runs.
+    pub event: &'static str,
+    pub reruns: u32,
+    pub no_rerun_steps: &'a [String],
+    /// `github-dispatch`: the artifacts this tool collects. `None` for
+    /// `github-tag-push`, whose workflow publishes the pre-release itself.
+    pub artifacts: Option<&'a [ArtifactMap]>,
+}
+
+impl BuildStep {
+    /// The step's CI workflow, or `None` for a local step.
+    pub fn ci(&self) -> Option<CiStep<'_>> {
+        match self {
+            BuildStep::GithubTagPush { workflow, reruns, no_rerun_steps } => Some(CiStep {
+                workflow,
+                event: "push",
+                reruns: *reruns,
+                no_rerun_steps,
+                artifacts: None,
+            }),
+            BuildStep::GithubDispatch { workflow, artifacts, reruns, no_rerun_steps } => Some(CiStep {
+                workflow,
+                event: "workflow_dispatch",
+                reruns: *reruns,
+                no_rerun_steps,
+                artifacts: Some(artifacts),
+            }),
+            BuildStep::Commands { .. } | BuildStep::XcodeDmg(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactMap {

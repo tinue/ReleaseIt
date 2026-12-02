@@ -11,9 +11,10 @@ use std::path::PathBuf;
 ///   release --reopen     undo --rc's date: the CHANGELOG entry is open again
 ///   release --release    promote the pre-release to "vX.Y.Z" in place (squash-merge to main)
 ///   release --next       start the next cycle: cut dev-X.Y.Z from main, bump version
+///   release --attach RUN finish the pre-release with CI run RUN, started earlier
 #[derive(Parser)]
 #[command(name = "release", disable_version_flag = true, verbatim_doc_comment)]
-#[command(group(ArgGroup::new("mode").args(["rc", "reopen", "release", "next", "build_only"])))]
+#[command(group(ArgGroup::new("mode").args(["rc", "reopen", "release", "next", "build_only", "attach"])))]
 struct Cli {
     /// Run as if started in this directory.
     #[arg(short = 'C', global = true, value_name = "DIR")]
@@ -40,6 +41,10 @@ struct Cli {
     /// Run checks and local build steps only; no git, no GitHub, no notarization.
     #[arg(long)]
     build_only: bool,
+    /// Finish the pre-release with this CI run (number or URL), already
+    /// started for the -pre tag: wait for it, collect, publish.
+    #[arg(long, value_name = "RUN", value_parser = releaseit::gh::parse_run_id)]
+    attach: Option<u64>,
     /// With --next: the version to start instead of the configured bump.
     #[arg(long, value_name = "X.Y.Z", requires = "next")]
     version: Option<String>,
@@ -76,7 +81,7 @@ fn real_main() -> Result<()> {
     let ctx = ctx::Ctx::new(cfg, root, version, ui::Ui { dry_run: cli.dry_run, yes: cli.yes });
 
     if let Some(Cmd::Ios { build_only, release }) = cli.cmd {
-        let mode_flags = cli.rc || cli.reopen || cli.release || cli.next || cli.build_only;
+        let mode_flags = cli.rc || cli.reopen || cli.release || cli.next || cli.build_only || cli.attach.is_some();
         anyhow::ensure!(!mode_flags, "put ios options after the subcommand: release ios --release");
         return appstore::ios::run(&ctx, build_only, release);
     }
@@ -86,6 +91,8 @@ fn real_main() -> Result<()> {
         modes::reopen::run(&ctx)
     } else if cli.release {
         modes::promote::run(&ctx)
+    } else if let Some(run_id) = cli.attach {
+        modes::pre::attach(&ctx, run_id)
     } else if cli.build_only {
         modes::build_only(&ctx)
     } else {

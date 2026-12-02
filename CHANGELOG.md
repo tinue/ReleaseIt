@@ -2,6 +2,9 @@
 
 ## [0.3.0] - work in progress
 
+- **A CI run GitHub can't report on yet is asked for again**: when `gh run watch` fails and GitHub doesn't show the run as finished (a 404 for a run it just started), `release` asks again for about 2 minutes instead of stopping.
+- **`release --attach <run>`**: finishes a pre-release with a CI run started earlier, given by number or URL, for a `release` that stopped while waiting for CI: waits for the run, collects its artifacts, runs the local build steps and publishes, without moving the `-pre` tag or dispatching again. The run must have built the commit the `-pre` tag points at.
+
 ## [0.2.0] - 2026-12-02
 
 - **A dispatched CI run is waited on by its ID**: `github-dispatch` takes the run `gh workflow run` reports starting and watches that run, instead of looking it up by commit (a lookup GitHub can answer late, and one that could pick up an older run at the same commit). The lookup by commit remains for `github-tag-push` and for a `gh` that reports no run, and now waits up to 5 minutes instead of 60 s.
