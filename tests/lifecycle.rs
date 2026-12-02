@@ -31,11 +31,13 @@ case "$1 $2" in
     [ "$new" != "$tag" ] && rm "$GH_STATE/$tag.json"; true ;;
   "release upload") ;;
   "release download") cp "$GH_STATE/files/$5" "$7/" ;;
-  "workflow run") ;;
+  "workflow run")
+    # Recent gh reports the run it started; older gh (no-run-url) does not.
+    if [ ! -e "$GH_STATE/no-run-url" ]; then echo "https://github.com/me/demo/actions/runs/43"; fi ;;
   "workflow view") if [ -e "$GH_STATE/no-workflow" ]; then exit 1; fi ;;
   "run list")
     echo "[{\"databaseId\":7,\"headSha\":\"old\",\"createdAt\":\"2000-01-01T00:00:00Z\"},{\"databaseId\":42,\"headSha\":\"$(git rev-parse HEAD)\",\"createdAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}]" ;;
-  "run watch") [ "$3" = 42 ] ;;
+  "run watch") [ "$3" = 42 ] || [ "$3" = 43 ] ;;
   "run download")
     mkdir -p "$5/app-linux" && echo elf > "$5/app-linux/App-0.1.0.AppImage" ;;
   *) echo "fake gh: unsupported: $*" >&2; exit 2 ;;
@@ -262,10 +264,33 @@ build:
     for name in ["demo.bin", "Demo-linux.AppImage", "Demo-examples.zip"] {
         assert!(create_line.contains(name), "{name} missing: {create_line}");
     }
-    assert!(log.contains("run watch 42"), "picked the run for HEAD, not the old one");
+    assert!(log.contains("run watch 43"), "waited on the run the dispatch reported");
+    assert!(!log.contains("run list"), "no search by commit when the dispatch gave the run");
     assert!(env.gh.state.join("v0.1.0-pre.json").exists());
     let json = fs::read_to_string(env.gh.state.join("v0.1.0-pre.json")).unwrap();
     assert!(json.contains("[1,2,3]"), "{json}");
+}
+
+#[test]
+fn dispatch_without_a_run_url_finds_the_run_by_commit() {
+    let env = setup_with(
+        r#"
+name: Demo
+version: { preset: cargo }
+changelog: { wip_marker: WIP }
+build:
+  - kind: github-dispatch
+    workflow: build.yml
+    artifacts:
+      - { artifact: app-linux, file: "App-*.AppImage", as: Demo-linux.AppImage, executable: true }
+"#,
+    );
+    fs::write(env.gh.state.join("no-run-url"), "").unwrap();
+    ok(&env, &["--yes"]);
+    let log = gh_log(&env);
+    assert!(log.contains("run list --workflow=build.yml"), "{log}");
+    assert!(log.contains("run watch 42"), "picked the run for HEAD, not the old one");
+    assert!(env.gh.state.join("v0.1.0-pre.json").exists());
 }
 
 #[test]

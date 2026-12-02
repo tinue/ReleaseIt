@@ -22,6 +22,22 @@ impl Ui {
         }
     }
 
+    /// Like `run`, but also return what the command printed (stdout and
+    /// stderr together, echoed as it would have been). Under --dry-run it
+    /// prints the command and returns an empty string.
+    pub fn run_output(&self, prog: &str, args: &[&str]) -> Result<String> {
+        if self.dry_run {
+            println!("[dry-run] {}", sh::display(prog, args));
+            return Ok(String::new());
+        }
+        let (ok, text) = sh::capture_all(prog, args)?;
+        print!("{text}");
+        if !ok {
+            bail!("`{}` failed", sh::display(prog, args));
+        }
+        Ok(text)
+    }
+
     /// Like `run`, but failure is only reported, not fatal (cleanup steps).
     pub fn run_lenient(&self, prog: &str, args: &[&str]) {
         if let Err(e) = self.run(prog, args) {

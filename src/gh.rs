@@ -79,11 +79,26 @@ struct Run {
     created_at: String,
 }
 
+/// The run ID in what `gh workflow run` printed: recent `gh` reports the run
+/// it started as `https://github.com/<owner>/<repo>/actions/runs/<id>`.
+/// `None` when it reported none (older `gh`, or an API answer without a body).
+pub fn dispatched_run_id(output: &str) -> Option<u64> {
+    let re = regex::Regex::new(r"/actions/runs/(\d+)").unwrap();
+    re.captures(output)?.get(1)?.as_str().parse().ok()
+}
+
+/// How long `find_run` keeps looking. GitHub's run list by commit can lag
+/// the run itself by well over a minute.
+const FIND_RUN_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Find the workflow run for `sha` created at or after `since` (RFC 3339,
 /// UTC — GitHub's createdAt format, so plain string comparison orders them).
-/// Polls for up to a minute, since a run takes a few seconds to appear.
+/// Polls for up to `FIND_RUN_TIMEOUT`, since a run can take a while to be
+/// listed. Used when the run's ID isn't known (tag-push workflows, or a
+/// dispatch that reported no run).
 pub fn find_run(workflow: &str, event: &str, sha: &str, since: &str) -> Result<u64> {
-    for _ in 0..30 {
+    let start = std::time::Instant::now();
+    while start.elapsed() < FIND_RUN_TIMEOUT {
         if let Some(json) = sh::try_capture(
             "gh",
             &[
@@ -103,8 +118,9 @@ pub fn find_run(workflow: &str, event: &str, sha: &str, since: &str) -> Result<u
         std::thread::sleep(Duration::from_secs(2));
     }
     bail!(
-        "no {workflow} run for commit {} appeared within 60s.\n  Check manually:  gh run list --workflow={workflow}",
-        crate::git::short(sha)
+        "no {workflow} run for commit {} appeared within {}s.\n  Check manually:  gh run list --workflow={workflow}",
+        crate::git::short(sha),
+        FIND_RUN_TIMEOUT.as_secs()
     );
 }
 
@@ -411,7 +427,18 @@ mod rerun_tests {
 
 #[cfg(test)]
 mod stale_tests {
-    use super::stale_assets;
+    use super::{dispatched_run_id, stale_assets};
+
+    #[test]
+    fn the_run_id_comes_from_the_dispatch_output() {
+        let out = "\u{2713} Created workflow_dispatch event for build.yml at v1.2.0-pre\n\n\
+                   https://github.com/me/app/actions/runs/46923864054\n\n\
+                   To see the created workflow run, try: gh run view 46923864054\n";
+        assert_eq!(dispatched_run_id(out), Some(46923864054));
+        let old = "Created workflow_dispatch event for build.yml at v1.2.0-pre\n\n\
+                   To see runs for this workflow, try: gh run list --workflow=build.yml\n";
+        assert_eq!(dispatched_run_id(old), None);
+    }
 
     #[test]
     fn only_assets_this_build_did_not_upload() {

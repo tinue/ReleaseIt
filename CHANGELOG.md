@@ -2,6 +2,8 @@
 
 ## [0.2.0] - work in progress
 
+- **A dispatched CI run is waited on by its ID**: `github-dispatch` takes the run `gh workflow run` reports starting and watches that run, instead of looking it up by commit (a lookup GitHub can answer late, and one that could pick up an older run at the same commit). The lookup by commit remains for `github-tag-push` and for a `gh` that reports no run, and now waits up to 5 minutes instead of 60 s.
+
 ## [0.1.0] - 2026-12-02
 
 - **First version**: one `release` command driven by `release.yaml`, replacing the per-project `bin/release` scripts of Calc-U-59 (macOS + iOS), Calc-U-1600, SharpDataExchange and VolumePruner.
