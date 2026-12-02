@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.0] - work in progress
+## [0.1.0] - 2026-12-02
 
 - **First version**: one `release` command driven by `release.yaml`, replacing the per-project `bin/release` scripts of Calc-U-59 (macOS + iOS), Calc-U-1600, SharpDataExchange and VolumePruner.
 - **Release cycle**: `release` (pre-release under `vX.Y.Z-pre`), `--rc` (dates the CHANGELOG entry), `--reopen` (undoes `--rc`'s date), `--release` (squash-merge to main, retarget the pre-release onto `vX.Y.Z` in place), `--next` (cut the next dev branch, bump the version), `--build-only`, `--dry-run`.
