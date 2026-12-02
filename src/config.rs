@@ -269,6 +269,12 @@ fn default_reruns() -> u32 {
     2
 }
 
+/// The CI steps that run the project's own code: a failure there fails the
+/// same way again, so it is never re-run.
+pub(crate) fn default_no_rerun_steps() -> Vec<String> {
+    ["build*", "test*", "*test", "*tests"].map(String::from).to_vec()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum BuildStep {
@@ -284,6 +290,8 @@ pub enum BuildStep {
         workflow: String,
         #[serde(default = "default_reruns")]
         reruns: u32,
+        #[serde(default = "default_no_rerun_steps")]
+        no_rerun_steps: Vec<String>,
     },
     /// CI workflow started via workflow_dispatch against the -pre tag; its
     /// artifacts are downloaded, renamed and uploaded by this tool.
@@ -294,6 +302,10 @@ pub enum BuildStep {
         /// fails: most CI failures are a download that failed for a moment.
         #[serde(default = "default_reruns")]
         reruns: u32,
+        /// Glob patterns (case ignored) of the step names whose failure is
+        /// the project's own (build, tests): such a run is not re-run.
+        #[serde(default = "default_no_rerun_steps")]
+        no_rerun_steps: Vec<String>,
     },
     /// Local Xcode archive → Developer ID export → DMG → notarize + staple.
     XcodeDmg(XcodeDmg),

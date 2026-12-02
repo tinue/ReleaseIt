@@ -109,9 +109,17 @@ pub fn find_run(workflow: &str, event: &str, sha: &str, since: &str) -> Result<u
 }
 
 #[derive(Debug, Deserialize)]
+struct Step {
+    name: String,
+    conclusion: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct Job {
     name: String,
     conclusion: Option<String>,
+    #[serde(default)]
+    steps: Vec<Step>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,34 +134,106 @@ fn run_state(id: &str) -> Option<RunState> {
     serde_json::from_str(&json).ok()
 }
 
+/// How a failed CI run is re-run: up to `count` times, never when a step
+/// matching one of `never_in` (glob patterns, case ignored) failed.
+#[derive(Debug, Clone, Copy)]
+pub struct Reruns<'a> {
+    pub count: u32,
+    pub never_in: &'a [String],
+}
+
+/// A job of a finished run: its name, conclusion and the steps that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobOutcome {
+    pub name: String,
+    pub conclusion: Option<String>,
+    pub failed_steps: Vec<String>,
+}
+
+impl From<&Job> for JobOutcome {
+    fn from(j: &Job) -> Self {
+        JobOutcome {
+            name: j.name.clone(),
+            conclusion: j.conclusion.clone(),
+            failed_steps: j
+                .steps
+                .iter()
+                .filter(|s| s.conclusion.as_deref() == Some("failure"))
+                .map(|s| s.name.clone())
+                .collect(),
+        }
+    }
+}
+
 /// What `watch` does after a run ended without success.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AfterFailure {
     /// Re-run these failed jobs.
     Rerun(Vec<String>),
+    /// A step of the project's own failed ("job: step"): another attempt
+    /// would fail the same way.
+    Permanent(Vec<String>),
     GiveUp,
 }
 
-/// A cancelled run was stopped on purpose, so it is never re-run; otherwise
-/// the failed jobs are, while re-runs are left. GitHub's `--failed` also
-/// re-runs the jobs a failed one cancelled (fail-fast) and its dependents.
-pub fn after_failure(run_conclusion: Option<&str>, jobs: &[(String, Option<String>)], reruns_left: u32) -> AfterFailure {
-    if reruns_left == 0 || run_conclusion == Some("cancelled") {
-        return AfterFailure::GiveUp;
-    }
-    let failed: Vec<String> = jobs
+fn step_matches(step: &str, patterns: &[String]) -> bool {
+    let opts = glob::MatchOptions {
+        case_sensitive: false,
+        ..Default::default()
+    };
+    patterns
         .iter()
-        .filter(|(_, c)| matches!(c.as_deref(), Some("failure" | "timed_out" | "startup_failure")))
-        .map(|(n, _)| n.clone())
-        .collect();
-    if failed.is_empty() { AfterFailure::GiveUp } else { AfterFailure::Rerun(failed) }
+        .any(|p| glob::Pattern::new(p).is_ok_and(|p| p.matches_with(step, opts)))
 }
 
-/// Wait for the run; when it fails, re-run its failed jobs up to `reruns`
-/// times (the jobs that passed keep their artifacts) before giving up.
-pub fn watch(run_id: u64, what: &str, reruns: u32) -> Result<()> {
+/// A cancelled run was stopped on purpose, so it is never re-run. A run
+/// whose failed step matches `never_in` (the build, the tests) failed for a
+/// reason of its own and is not re-run either; one that failed elsewhere (a
+/// download, a runner that went away, a timeout) has its failed jobs re-run
+/// while re-runs are left. GitHub's `--failed` also re-runs the jobs a
+/// failed one cancelled (fail-fast) and its dependents.
+pub fn after_failure(
+    run_conclusion: Option<&str>,
+    jobs: &[JobOutcome],
+    never_in: &[String],
+    reruns_left: u32,
+) -> AfterFailure {
+    if run_conclusion == Some("cancelled") {
+        return AfterFailure::GiveUp;
+    }
+    let failed: Vec<&JobOutcome> = jobs
+        .iter()
+        .filter(|j| {
+            matches!(
+                j.conclusion.as_deref(),
+                Some("failure" | "timed_out" | "startup_failure")
+            )
+        })
+        .collect();
+    let permanent: Vec<String> = failed
+        .iter()
+        .flat_map(|j| {
+            j.failed_steps
+                .iter()
+                .filter(|s| step_matches(s, never_in))
+                .map(move |s| format!("{}: {s}", j.name))
+        })
+        .collect();
+    if !permanent.is_empty() {
+        return AfterFailure::Permanent(permanent);
+    }
+    if reruns_left == 0 || failed.is_empty() {
+        return AfterFailure::GiveUp;
+    }
+    AfterFailure::Rerun(failed.iter().map(|j| j.name.clone()).collect())
+}
+
+/// Wait for the run; when it fails for a passing reason, re-run its failed
+/// jobs up to `reruns.count` times (the jobs that passed keep their
+/// artifacts) before giving up.
+pub fn watch(run_id: u64, what: &str, reruns: Reruns) -> Result<()> {
     let id = run_id.to_string();
-    let mut left = reruns;
+    let mut left = reruns.count;
     loop {
         // 30 s, not gh's default 3 s: a CI run takes minutes, and a long
         // queue would otherwise spend a large share of the hourly API quota.
@@ -161,12 +241,16 @@ pub fn watch(run_id: u64, what: &str, reruns: u32) -> Result<()> {
             return Ok(());
         }
         let state = run_state(&id);
-        let jobs: Vec<(String, Option<String>)> = state
-            .as_ref()
-            .map(|s| s.jobs.iter().map(|j| (j.name.clone(), j.conclusion.clone())).collect())
-            .unwrap_or_default();
+        let jobs: Vec<JobOutcome> =
+            state.as_ref().map(|s| s.jobs.iter().map(JobOutcome::from).collect()).unwrap_or_default();
         let conclusion = state.as_ref().and_then(|s| s.conclusion.as_deref());
-        match after_failure(conclusion, &jobs, left) {
+        let give_up = |why: String| {
+            anyhow::anyhow!(
+                "CI run {run_id} for {what} failed{why}.\n  View logs:   gh run view {run_id} --log-failed\n  \
+                 Fix the problem, then re-run `release` to re-cut the pre-release."
+            )
+        };
+        match after_failure(conclusion, &jobs, reruns.never_in, left) {
             AfterFailure::Rerun(failed) => {
                 left -= 1;
                 println!(
@@ -184,10 +268,13 @@ pub fn watch(run_id: u64, what: &str, reruns: u32) -> Result<()> {
                     std::thread::sleep(Duration::from_secs(2));
                 }
             }
-            AfterFailure::GiveUp => bail!(
-                "CI run {run_id} for {what} failed.\n  View logs:   gh run view {run_id} --log-failed\n  \
-                 Fix the problem, then re-run `release` to re-cut the pre-release."
-            ),
+            AfterFailure::Permanent(steps) => {
+                return Err(give_up(format!(
+                    " in {} (not re-run: it would fail again)",
+                    steps.join(", ")
+                )));
+            }
+            AfterFailure::GiveUp => return Err(give_up(String::new())),
         }
     }
 }
@@ -205,37 +292,120 @@ pub fn stale_assets(published: &[String], uploaded: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod rerun_tests {
-    use super::{AfterFailure, after_failure};
+    use super::{AfterFailure, JobOutcome, after_failure};
 
-    fn jobs(list: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
-        list.iter().map(|(n, c)| (n.to_string(), Some(c.to_string()))).collect()
+    fn job(name: &str, conclusion: &str, failed_steps: &[&str]) -> JobOutcome {
+        JobOutcome {
+            name: name.into(),
+            conclusion: Some(conclusion.into()),
+            failed_steps: failed_steps.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn never() -> Vec<String> {
+        crate::config::default_no_rerun_steps()
     }
 
     #[test]
     fn failed_jobs_are_rerun_while_reruns_are_left() {
-        let j = jobs(&[("linux", "success"), ("windows", "failure"), ("mac", "timed_out")]);
+        let j = [
+            job("linux", "success", &[]),
+            job("windows", "failure", &["Install Qt6 (MSVC)"]),
+            job("mac", "timed_out", &[]),
+        ];
         assert_eq!(
-            after_failure(Some("failure"), &j, 2),
+            after_failure(Some("failure"), &j, &never(), 2),
             AfterFailure::Rerun(vec!["windows".into(), "mac".into()])
         );
     }
 
     #[test]
     fn no_rerun_when_none_are_left() {
-        let j = jobs(&[("windows", "failure")]);
-        assert_eq!(after_failure(Some("failure"), &j, 0), AfterFailure::GiveUp);
+        let j = [job("windows", "failure", &["Fetch ROMs"])];
+        assert_eq!(
+            after_failure(Some("failure"), &j, &never(), 0),
+            AfterFailure::GiveUp
+        );
     }
 
     #[test]
     fn a_cancelled_run_is_not_rerun() {
-        let j = jobs(&[("windows", "cancelled"), ("linux", "failure")]);
-        assert_eq!(after_failure(Some("cancelled"), &j, 2), AfterFailure::GiveUp);
+        let j = [
+            job("windows", "cancelled", &[]),
+            job("linux", "failure", &["Fetch ROMs"]),
+        ];
+        assert_eq!(
+            after_failure(Some("cancelled"), &j, &never(), 2),
+            AfterFailure::GiveUp
+        );
     }
 
     #[test]
     fn nothing_to_rerun_without_a_failed_job() {
-        let j = jobs(&[("linux", "success"), ("mac", "cancelled")]);
-        assert_eq!(after_failure(Some("failure"), &j, 2), AfterFailure::GiveUp);
+        let j = [job("linux", "success", &[]), job("mac", "cancelled", &[])];
+        assert_eq!(
+            after_failure(Some("failure"), &j, &never(), 2),
+            AfterFailure::GiveUp
+        );
+    }
+
+    // Calc-U-59's run 46716418004: the web client's Playwright tests failed.
+    #[test]
+    fn a_failed_test_is_not_rerun() {
+        let j = [
+            job("desktop / linux-x86_64", "success", &[]),
+            job("web", "failure", &["Test"]),
+        ];
+        assert_eq!(
+            after_failure(Some("failure"), &j, &never(), 2),
+            AfterFailure::Permanent(vec!["web: Test".into()])
+        );
+    }
+
+    #[test]
+    fn a_failed_build_is_not_rerun_with_another_job_that_could_be() {
+        let j = [
+            job("windows", "failure", &["Install Qt6 (MSVC)"]),
+            job("linux", "failure", &["Build AppImage"]),
+            job("mac", "failure", &["Run tests"]),
+        ];
+        assert_eq!(
+            after_failure(Some("failure"), &j, &never(), 2),
+            AfterFailure::Permanent(vec![
+                "linux: Build AppImage".into(),
+                "mac: Run tests".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn step_names_match_without_case_and_by_the_project_patterns() {
+        let j = [
+            job("web", "failure", &["Test the web client"]),
+            job("help", "failure", &["BUILD"]),
+        ];
+        assert!(
+            matches!(after_failure(Some("failure"), &j, &never(), 2), AfterFailure::Permanent(p) if p.len() == 2)
+        );
+        // A project that names no step as its own re-runs everything.
+        assert_eq!(
+            after_failure(Some("failure"), &j, &[], 2),
+            AfterFailure::Rerun(vec!["web".into(), "help".into()])
+        );
+        let only_lint = vec!["lint".to_string()];
+        assert_eq!(
+            after_failure(Some("failure"), &j, &only_lint, 2),
+            AfterFailure::Rerun(vec!["web".into(), "help".into()])
+        );
+    }
+
+    #[test]
+    fn a_job_lost_without_a_failed_step_is_rerun() {
+        let j = [job("windows", "failure", &[])];
+        assert_eq!(
+            after_failure(Some("failure"), &j, &never(), 1),
+            AfterFailure::Rerun(vec!["windows".into()])
+        );
     }
 }
 

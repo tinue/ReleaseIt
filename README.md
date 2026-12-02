@@ -207,6 +207,20 @@ When a CI run fails, `release` re-runs its failed jobs (`gh run rerun
 --failed`; the jobs that passed keep their artifacts) up to `reruns` times
 (default 2, on `github-dispatch` and `github-tag-push`), so a download that
 failed for a moment does not cost the whole run. A cancelled run is never
+re-run, and neither is one that failed in a step running the project's own
+code: a build or test failure would only fail again. Those steps are named by
+`no_rerun_steps`, glob patterns matched against the step names with case
+ignored (default `["build*", "test*", "*test", "*tests"]`; `[]` re-runs
+every failure):
+
+```yaml
+  - kind: github-dispatch
+    workflow: build.yml
+    no_rerun_steps: ["build*", "test*", "*tests", "lint"]
+    artifacts: [...]
+```
+
+A job that failed outside any step (a runner that went away) or timed out is
 re-run.
 
 A `github-dispatch` workflow must already exist on the main branch: GitHub

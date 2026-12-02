@@ -19,11 +19,11 @@ pub struct Pending<'a> {
     workflow: &'a str,
     event: &'static str,
     artifacts: Option<&'a [ArtifactMap]>,
-    reruns: u32,
+    reruns: gh::Reruns<'a>,
 }
 
 /// `github-tag-push`: the tag push already started it.
-pub fn tag_push(workflow: &str, reruns: u32) -> Pending<'_> {
+pub fn tag_push<'a>(workflow: &'a str, reruns: gh::Reruns<'a>) -> Pending<'a> {
     Pending { workflow, event: "push", artifacts: None, reruns }
 }
 
@@ -32,7 +32,7 @@ pub fn dispatch<'a>(
     ctx: &Ctx,
     workflow: &'a str,
     artifacts: &'a [ArtifactMap],
-    reruns: u32,
+    reruns: gh::Reruns<'a>,
     sha: &str,
 ) -> Result<Pending<'a>> {
     println!("Triggering {workflow} at {} (commit {})…", ctx.pre_tag, git::short(sha));
