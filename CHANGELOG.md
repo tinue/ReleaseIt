@@ -1,5 +1,7 @@
 # Changelog
 
+## [0.2.0] - work in progress
+
 ## [0.1.0] - 2026-12-02
 
 - **First version**: one `release` command driven by `release.yaml`, replacing the per-project `bin/release` scripts of Calc-U-59 (macOS + iOS), Calc-U-1600, SharpDataExchange and VolumePruner.
