@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.0] - 2026-12-05
+
+- **One colon after an App Store category**: a CHANGELOG line written `- **Keys:** …` (the colon inside the bold) or `- **Keys**: …` becomes `• KEYS: …` in `whatsnew.txt`, not `• KEYS:: …`.
+
 ## [0.3.0] - 2026-12-02
 
 - **A CI run GitHub can't report on yet is asked for again**: when `gh run watch` fails and GitHub doesn't show the run as finished (a 404 for a run it just started), `release` asks again for about 2 minutes instead of stopping.

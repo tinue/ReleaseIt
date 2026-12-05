@@ -25,8 +25,11 @@ pub fn convert(notes: &str) -> String {
         let mut line = line.to_string();
         if let Some(rest) = line.strip_prefix("- **") {
             if let Some(n) = rest.find("**") {
-                let cat = &rest[..n];
+                // The category's colon may be written inside the bold
+                // ("**Keys:**") or after it ("**Keys**:"); the line gets one.
+                let cat = rest[..n].trim_end().trim_end_matches(':');
                 let tail = &rest[n + 2..];
+                let tail = tail.strip_prefix(':').unwrap_or(tail);
                 let tail = tail.strip_prefix(' ').unwrap_or(tail);
                 out.push(format!("• {}: {tail}", cat.to_ascii_uppercase()));
                 continue;
@@ -151,6 +154,12 @@ mod tests {
             convert(md),
             "• KEYBOARD: Fixed \"x\" ‹y›\n\nFIXES\n- plain bold item\n• Whole\nUnclosed"
         );
+    }
+
+    #[test]
+    fn one_colon_after_the_category() {
+        let md = "- **Keys:** fast typing\n- **Paper**: dimmed\n- **Linux** window";
+        assert_eq!(convert(md), "• KEYS: fast typing\n• PAPER: dimmed\n• LINUX: window");
     }
 
     /// Golden output produced by the original bin/release awk/sed pipeline on
