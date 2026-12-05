@@ -1,5 +1,7 @@
 # Changelog
 
+## [0.4.1] - work in progress
+
 ## [0.4.0] - 2026-12-05
 
 - **One colon after an App Store category**: a CHANGELOG line written `- **Keys:** …` (the colon inside the bold) or `- **Keys**: …` becomes `• KEYS: …` in `whatsnew.txt`, not `• KEYS:: …`.
