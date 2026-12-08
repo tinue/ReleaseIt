@@ -2,6 +2,11 @@
 
 ## [0.4.1] - work in progress
 
+- **Pins**: `pins:` in `release.yaml` names the releases of other projects a project is built against. `release pins` shows them against their upstreams' releases (`PRE`, `GONE`, `STALE`); `release pin NAME [TAG]` re-pins one with the pin's own verifying `update` command (given the tag and its commit, 40 or 64 hex digits), commits only the pin's files and pushes.
+- **No release against a pre-release**: `release --rc` and `release --release` refuse while a pin names a `-pre` tag or a tag that is gone; a plain `release` warns.
+- **What is released is what was built**: `release --release` refuses a dev branch whose files differ from the `-pre` tag's, until the release candidate is re-cut.
+- **`release train status|run`**: the projects of a `release-train.yaml`, in the order of their pins: re-pinned, release candidate and release, one after the other, resumable.
+
 ## [0.4.0] - 2026-12-05
 
 - **One colon after an App Store category**: a CHANGELOG line written `- **Keys:** …` (the colon inside the bold) or `- **Keys**: …` becomes `• KEYS: …` in `whatsnew.txt`, not `• KEYS:: …`.
