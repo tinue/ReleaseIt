@@ -16,6 +16,9 @@
 //! with that `origin` and that `tag_prefix` is the upstream, and goes first.
 //! Pins to projects outside the train are left alone. A cycle is an error.
 //!
+//! A member with `release: false` is never changed: `run` prints the update
+//! commands its pins need, for its own publishing procedure.
+//!
 //! `status` shows each member's version, whether it is released, the commits
 //! since its last release and its pins. `run` goes member by member, asking
 //! before each: re-pin to the upstreams' newest releases (a released member
@@ -47,7 +50,8 @@ struct MemberCfg {
     name: String,
     /// Relative to the train file.
     path: PathBuf,
-    /// false: no release of its own (a website): its pins only, from here.
+    /// false: no release of its own (a website): its pins only, from here;
+    /// `run` shows its re-pins and leaves them to the member's own procedure.
     #[serde(default = "yes")]
     release: bool,
     /// The pins of a member without a release.yaml.
@@ -417,6 +421,15 @@ pub fn run(
             plan.push("release --rc, then release --release".to_string());
         }
         println!("{}: {}", m.name, plan.join("; "));
+        if m.cfg.is_none() {
+            // Without a release of its own (a website) the member's publishing
+            // is its own procedure: the train names the re-pins, never runs them.
+            println!("{}: not changed by the train; by hand, in {}:", m.name, m.root.display());
+            for (p, t) in &repins {
+                println!("  {}", p.update.replace("{tag}", t));
+            }
+            continue;
+        }
         if ui.dry_run {
             if let Some(v) = &version {
                 released.insert(
@@ -441,11 +454,7 @@ pub fn run(
             release(m, &["--next"], ui)?;
         }
         for (p, t) in &repins {
-            if m.cfg.is_some() {
-                release(m, &["pin", &p.name, t], ui)?;
-            } else {
-                pins::repin(ui, &m.root, p, Some(t))?;
-            }
+            release(m, &["pin", &p.name, t], ui)?;
         }
         if m.cfg.is_some() {
             release(m, &["--rc"], ui)?;

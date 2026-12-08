@@ -344,7 +344,9 @@ left alone; a cycle is an error naming its members.
   asking first: when a pin's upstream has a newer release, `release --next` (if
   the member's version is released), `release pin`, then `release --rc` and
   `release --release`; a member with nothing new is skipped. At the end it
-  offers `--next` for the members it released. Every decision is read from the
+  offers `--next` for the members it released. A `release: false` member is
+  never changed: `run` prints its pins' update commands, to be run within its
+  own publishing procedure (a website that publishes on push). Every decision is read from the
   repositories, so after a failure fix it and run again. `--dry-run` shows the
   plan.
 

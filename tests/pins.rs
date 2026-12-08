@@ -408,6 +408,27 @@ fn the_train_releases_upstreams_first() {
 }
 
 #[test]
+fn a_member_without_releases_is_only_told() {
+    let w = World::new();
+    let (_up, _down) = two_projects(&w);
+    let site = w.path("site");
+    fs::create_dir_all(&site).unwrap();
+    git(&site, &["init", "-q", "-b", "main"]);
+    git(&site, &["remote", "add", "origin", w.path("site-origin.git").to_str().unwrap()]);
+    fs::write(site.join("pins.txt"), "up=up-v0.0.9\n").unwrap();
+    let train = format!(
+        "members:\n  - {{ name: up, path: up }}\n  - name: site\n    path: site\n    release: false\n    pins:\n      \
+         - {{ name: up, repo: me/up, tag_prefix: up-, remote: {}, read: {{ file: pins.txt, regex: '^up=(\\S+)' }}, \
+         update: 'echo up={{tag}} > pins.txt', files: [pins.txt] }}\n",
+        w.path("up-origin.git").display()
+    );
+    fs::write(w.path("release-train.yaml"), train).unwrap();
+    let out = w.ok(&w.path(""), &["--yes", "train", "run"]);
+    assert!(out.contains("site: not changed by the train") && out.contains("echo up=up-v0.1.0 > pins.txt"), "{out}");
+    assert_eq!(fs::read_to_string(site.join("pins.txt")).unwrap(), "up=up-v0.0.9\n");
+}
+
+#[test]
 fn a_cycle_is_named() {
     let w = World::new();
     let (up, _down) = two_projects(&w);
