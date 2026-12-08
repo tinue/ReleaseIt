@@ -323,6 +323,8 @@ Projects that pin each other are released in order by **`release train`**,
 from a `release-train.yaml` (`-f FILE` for another):
 
 ```yaml
+groups:                             # names for sets of members, for --only, --skip, --pin-only
+  emulators: [calc-u-1600]
 members:
   - { name: cuasm, path: ../Calc-U-Asm }
   - { name: sde, path: ../../sharp/common/Sharp-Data-Exchange }
@@ -340,12 +342,15 @@ left alone; a cycle is an error naming its members.
 - **`release train status`**: per member, in order, its version, whether it is
   released, its commits since the last release (not counting ReleaseIt's own
   bump and date commits) and its pins.
-- **`release train run [--from M] [--only M…] [--skip M…]`**: per member,
+- **`release train run [--from M] [--only M…] [--skip M…] [--pin-only M…]`**: per member,
   asking first: when a pin's upstream has a newer release, `release --next` (if
   the member's version is released), `release pin`, then `release --rc` and
   `release --release`; a member with nothing new is skipped. At the end it
   offers `--next` for the members it released (under `-y` it only lists the
-  commands: a new version is not a question `-y` answers). A `release: false` member is
+  commands: a new version is not a question `-y` answers).
+  `--only`, `--skip` and `--pin-only` take member or group names.
+  `--pin-only M…` re-pins those members to what the train released (commit,
+  push) and releases none of them: their releases follow by hand. A `release: false` member is
   never changed: `run` prints its pins' update commands, to be run within its
   own publishing procedure (a website that publishes on push). Every decision is read from the
   repositories, so after a failure fix it and run again. `--dry-run` shows the

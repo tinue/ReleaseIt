@@ -41,6 +41,10 @@ pub const FILE_NAME: &str = "release-train.yaml";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrainFile {
+    /// Names for sets of members, usable wherever a member name is
+    /// (`--only`, `--skip`, `--pin-only`).
+    #[serde(default)]
+    groups: BTreeMap<String, Vec<String>>,
     members: Vec<MemberCfg>,
 }
 
@@ -175,7 +179,14 @@ fn repo_of(url: &str) -> Option<String> {
     )
 }
 
+/// The members and the groups (each checked to name members only).
+type Groups = BTreeMap<String, Vec<String>>;
+
 fn load(file: &Path) -> Result<Vec<Member>> {
+    Ok(load_all(file)?.0)
+}
+
+fn load_all(file: &Path) -> Result<(Vec<Member>, Groups)> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
     let train: TrainFile =
@@ -235,7 +246,32 @@ fn load(file: &Path) -> Result<Vec<Member>> {
             pins,
         });
     }
-    Ok(members)
+    for (g, names) in &train.groups {
+        if members.iter().any(|m| &m.name == g) {
+            bail!("{}: group `{g}` has a member's name", file.display());
+        }
+        for n in names {
+            if !members.iter().any(|m| &m.name == n) {
+                bail!("{}: group `{g}` names `{n}`, which is no member", file.display());
+            }
+        }
+    }
+    Ok((members, train.groups))
+}
+
+/// Member and group names as member names; an unknown name is an error.
+fn expand(names: &[String], members: &[Member], groups: &Groups, file: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for n in names {
+        if let Some(g) = groups.get(n) {
+            out.extend(g.iter().cloned());
+        } else if members.iter().any(|m| &m.name == n) {
+            out.push(n.clone());
+        } else {
+            bail!("no member or group `{n}` in {}", file.display());
+        }
+    }
+    Ok(out)
 }
 
 /// The index of the member a pin points at, if it is in the train.
@@ -339,6 +375,40 @@ fn release(m: &Member, args: &[&str], ui: &Ui) -> Result<()> {
         .with_context(|| format!("member {}: `release {}` failed", m.name, args.join(" ")))
 }
 
+/// `--pin-only`: the member's re-pins, committed and pushed on the branch it
+/// is on; no release. Not on a released dev branch: that version is closed.
+fn pin_member(m: &Member, repins: &[(&PinCfg, String)], ui: &Ui) -> Result<()> {
+    if repins.is_empty() {
+        println!("{}: nothing to pin (pin only)", m.name);
+        return Ok(());
+    }
+    let plan: Vec<String> = repins.iter().map(|(p, t)| format!("pin {} to {t}", p.name)).collect();
+    println!("{}: {} (pin only: no release)", m.name, plan.join("; "));
+    let Some(cfg) = &m.cfg else {
+        println!("{}: not changed by the train; by hand, in {}:", m.name, m.root.display());
+        for (p, t) in repins {
+            println!("  {}", p.update.replace("{tag}", t));
+        }
+        return Ok(());
+    };
+    if cfg.branching == crate::config::Branching::Dev
+        && let Some(v) = m.version()?
+        && m.remote_tags()?.contains(&m.tag(&v))
+    {
+        bail!("member {}: {v} is released; start its next version (release --next) before pinning it", m.name);
+    }
+    if ui.dry_run {
+        return Ok(());
+    }
+    if !ui.confirm(&format!("Pin {}?", m.name))? {
+        bail!("stopped before {}; `release train run --from {}` continues there", m.name, m.name);
+    }
+    for (p, t) in repins {
+        release(m, &["pin", &p.name, t], ui)?;
+    }
+    Ok(())
+}
+
 /// `release train run`.
 pub fn run(
     file: &Path,
@@ -346,16 +416,16 @@ pub fn run(
     from: Option<&str>,
     only: &[String],
     skip: &[String],
+    pin_only: &[String],
 ) -> Result<()> {
-    let members = load(file)?;
-    for n in only
-        .iter()
-        .chain(skip)
-        .chain(from.map(String::from).as_ref())
+    let (members, groups) = load_all(file)?;
+    let only = &expand(only, &members, &groups, file)?;
+    let skip = &expand(skip, &members, &groups, file)?;
+    let pin_only = &expand(pin_only, &members, &groups, file)?;
+    if let Some(f) = from
+        && !members.iter().any(|m| m.name == f)
     {
-        if !members.iter().any(|m| &m.name == n) {
-            bail!("no member `{n}` in {}", file.display());
-        }
+        bail!("no member `{f}` in {}", file.display());
     }
     let ordered = order(&members)?;
     let start = from.map_or(0, |f| {
@@ -389,6 +459,10 @@ pub fn run(
             {
                 repins.push((p, t));
             }
+        }
+        if pin_only.contains(&m.name) {
+            pin_member(m, &repins, ui)?;
+            continue;
         }
         let version = m.version()?;
         let tags = if m.cfg.is_some() {

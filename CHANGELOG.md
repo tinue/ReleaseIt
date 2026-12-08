@@ -6,6 +6,7 @@
 - **No release against a pre-release**: `release --rc` and `release --release` refuse while a pin names a `-pre` tag or a tag that is gone; a plain `release` warns.
 - **What is released is what was built**: `release --release` refuses a dev branch whose files differ from the `-pre` tag's, until the release candidate is re-cut.
 - **`release train status|run`**: the projects of a `release-train.yaml`, in the order of their pins: re-pinned, release candidate and release, one after the other, resumable.
+- **Train groups and `--pin-only`**: `groups:` in `release-train.yaml` names sets of members for `--only`, `--skip` and `--pin-only`; `--pin-only` re-pins members to what the train released and releases none of them.
 
 ## [0.4.0] - 2026-12-05
 

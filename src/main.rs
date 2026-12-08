@@ -93,12 +93,15 @@ enum TrainAction {
         /// Start at this member (the ones before are taken as done).
         #[arg(long, value_name = "MEMBER")]
         from: Option<String>,
-        /// Only these members.
+        /// Only these members (or groups).
         #[arg(long, value_name = "MEMBER", num_args = 1..)]
         only: Vec<String>,
-        /// Leave these members out.
+        /// Leave these members (or groups) out.
         #[arg(long, value_name = "MEMBER", num_args = 1..)]
         skip: Vec<String>,
+        /// Only re-pin these members (or groups): commit, push, release none of them.
+        #[arg(long, value_name = "MEMBER", num_args = 1..)]
+        pin_only: Vec<String>,
     },
 }
 
@@ -120,7 +123,9 @@ fn real_main() -> Result<()> {
         let ui = ui::Ui { dry_run: cli.dry_run, yes: cli.yes };
         return match action {
             TrainAction::Status => train::status(&file),
-            TrainAction::Run { from, only, skip } => train::run(&file, &ui, from.as_deref(), only, skip),
+            TrainAction::Run { from, only, skip, pin_only } => {
+                train::run(&file, &ui, from.as_deref(), only, skip, pin_only)
+            }
         };
     }
     let root = sh::enter_repo_root(cli.dir.as_deref())?;

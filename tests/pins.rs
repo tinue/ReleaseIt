@@ -431,6 +431,22 @@ fn a_member_without_releases_is_only_told() {
 }
 
 #[test]
+fn pin_only_members_are_pinned_not_released() {
+    let w = World::new();
+    let (up, down) = two_projects(&w);
+    let train = "groups:\n  downstream: [down]\nmembers:\n  - { name: up, path: up }\n  - { name: down, path: down }\n";
+    fs::write(w.path("release-train.yaml"), train).unwrap();
+    assert!(w.fails(&w.path(""), &["train", "run", "--pin-only", "dow"]).contains("no member or group `dow`"));
+    let out = w.ok(&w.path(""), &["--yes", "train", "run", "--pin-only", "downstream"]);
+    assert!(out.contains("down: pin up to up-v0.1.0 (pin only: no release)"), "{out}");
+    assert!(git(&up, &["ls-remote", "--tags", "origin"]).contains("refs/tags/up-v0.1.0"));
+    assert!(fs::read_to_string(down.join("deps.txt")).unwrap().starts_with("up=up-v0.1.0\n"));
+    assert_eq!(git(&down, &["log", "-1", "--format=%s", "origin/dev-0.1.0"]), "Pin up to up-v0.1.0");
+    assert!(!git(&down, &["ls-remote", "--tags", "origin"]).contains("refs/tags/v0.1.0"));
+    assert!(w.ok(&w.path(""), &["--yes", "train", "run", "--pin-only", "down"]).contains("down: nothing to pin"));
+}
+
+#[test]
 fn a_cycle_is_named() {
     let w = World::new();
     let (up, _down) = two_projects(&w);
