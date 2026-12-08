@@ -484,6 +484,12 @@ pub fn run(
     );
     for i in next_candidates {
         let m = &members[i];
+        // Starting a new version is its own decision: --yes answers the
+        // releases' questions, not this one.
+        if ui.yes {
+            println!("Not started under --yes: release -C {} --next", m.root.display());
+            continue;
+        }
         if ui.confirm(&format!(
             "Start {}'s next version (release --next)?",
             m.name

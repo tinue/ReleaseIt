@@ -399,6 +399,8 @@ fn the_train_releases_upstreams_first() {
             .starts_with("up=up-v0.1.0\n")
     );
     assert!(git(&down, &["ls-remote", "--tags", "origin"]).contains("refs/tags/v0.1.0"));
+    // --yes starts no next version: it names the command.
+    assert!(git(&up, &["rev-parse", "--abbrev-ref", "HEAD"]) == "dev-0.1.0");
     // Done: run again and nothing is left.
     let again = w.ok(&base, &["--yes", "train", "run"]);
     assert!(
