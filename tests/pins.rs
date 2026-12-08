@@ -1,0 +1,429 @@
+//! Pins, their guards, "what was built is what is released", and the train:
+//! throwaway repositories with bare origins and a fake `gh`.
+
+mod common;
+
+use common::FakeGh;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const FAKE_GH: &str = r#"#!/bin/bash
+# State: $GH_STATE/<tag>.json per release; $GH_STATE/list-<owner>_<repo>.json
+# answers `release list -R owner/repo`. Log: $GH_STATE/log.
+echo "$*" >> "$GH_STATE/log"
+case "$1 $2" in
+  "release view")
+    f="$GH_STATE/$3.json"; [ -f "$f" ] || exit 1; cat "$f" ;;
+  "release list")
+    f="$GH_STATE/list-$(echo "$4" | tr / _).json"; if [ -f "$f" ]; then cat "$f"; else echo "[]"; fi ;;
+  "release create")
+    tag="$3"; shift 3; assets=""
+    while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do assets="$assets${assets:+,}{\"name\":\"$(basename "$1")\"}"; shift; done
+    pre=false; for a in "$@"; do [ "$a" = "--prerelease" ] && pre=true; done
+    echo "{\"isPrerelease\":$pre,\"isDraft\":false,\"assets\":[$assets],\"url\":\"https://x/$tag\"}" > "$GH_STATE/$tag.json" ;;
+  "release edit")
+    tag="$3"; shift 3; new="$tag"; pre=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --tag) new="$2"; shift ;; --prerelease=false) pre=false ;; --prerelease) pre=true ;; esac; shift
+    done
+    j=$(cat "$GH_STATE/$tag.json")
+    [ -n "$pre" ] && j=$(echo "$j" | sed -E "s/\"isPrerelease\":(true|false)/\"isPrerelease\":$pre/")
+    echo "$j" | sed "s#https://x/$tag#https://x/$new#" > "$GH_STATE/$new.json"
+    [ "$new" != "$tag" ] && rm "$GH_STATE/$tag.json"; true ;;
+  "release upload") ;;
+  *) echo "fake gh: unsupported: $*" >&2; exit 2 ;;
+esac
+"#;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+struct World {
+    tmp: tempfile::TempDir,
+    gh: FakeGh,
+}
+
+impl World {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = FakeGh::install(tmp.path(), FAKE_GH);
+        World { tmp, gh }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name)
+    }
+
+    /// A bare repository `<name>.git` with commits tagged `tags`.
+    fn upstream(&self, name: &str, format: &str, tags: &[&str]) -> PathBuf {
+        let bare = self.path(&format!("{name}.git"));
+        let src = self.path(&format!("{name}-src"));
+        let fmt = format!("--object-format={format}");
+        git(
+            self.tmp.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                &fmt,
+                "-b",
+                "main",
+                bare.to_str().unwrap(),
+            ],
+        );
+        git(
+            self.tmp.path(),
+            &["init", "-q", &fmt, "-b", "main", src.to_str().unwrap()],
+        );
+        git(&src, &["config", "user.email", "t@example.com"]);
+        git(&src, &["config", "user.name", "Test"]);
+        for t in tags {
+            fs::write(src.join("f"), t).unwrap();
+            git(&src, &["add", "f"]);
+            git(&src, &["commit", "-q", "-m", t]);
+            git(&src, &["tag", t]);
+        }
+        git(
+            &src,
+            &["push", "-q", "--tags", bare.to_str().unwrap(), "main"],
+        );
+        bare
+    }
+
+    /// `gh release list -R repo` answers these (tag, is_prerelease).
+    fn releases(&self, repo: &str, list: &[(&str, bool)]) {
+        let items: Vec<String> = list
+            .iter()
+            .map(|(t, p)| format!("{{\"tagName\":\"{t}\",\"isPrerelease\":{p}}}"))
+            .collect();
+        fs::write(
+            self.gh
+                .state
+                .join(format!("list-{}.json", repo.replace('/', "_"))),
+            format!("[{}]", items.join(",")),
+        )
+        .unwrap();
+    }
+
+    /// A project `name` (bare origin `<name>-origin.git`, clone `name`) on
+    /// dev-0.1.0 with `yaml` and `files`.
+    fn project(&self, name: &str, yaml: &str, files: &[(&str, &str)]) -> PathBuf {
+        self.project_in("sha1", name, yaml, files)
+    }
+
+    /// `project` in a repository of the object format `format`.
+    fn project_in(&self, format: &str, name: &str, yaml: &str, files: &[(&str, &str)]) -> PathBuf {
+        let remote = self.path(&format!("{name}-origin.git"));
+        let work = self.path(name);
+        let fmt = format!("--object-format={format}");
+        git(
+            self.tmp.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                &fmt,
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        git(
+            self.tmp.path(),
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        git(&work, &["config", "user.email", "t@example.com"]);
+        git(&work, &["config", "user.name", "Test"]);
+        git(&work, &["checkout", "-q", "-b", "main"]);
+        fs::write(work.join("README.md"), "x\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "init"]);
+        git(&work, &["push", "-q", "-u", "origin", "main"]);
+        git(&work, &["checkout", "-q", "-b", "dev-0.1.0"]);
+        fs::write(
+            work.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            work.join("CHANGELOG.md"),
+            "# Changelog\n\n## [0.1.0] - WIP\n\n- **Feature** first\n",
+        )
+        .unwrap();
+        fs::write(work.join("release.yaml"), yaml).unwrap();
+        for (f, text) in files {
+            fs::write(work.join(f), text).unwrap();
+        }
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "dev"]);
+        git(&work, &["push", "-q", "-u", "origin", "dev-0.1.0"]);
+        work
+    }
+
+    fn release(&self, dir: &Path, args: &[&str]) -> Output {
+        self.gh.run(
+            Command::new(env!("CARGO_BIN_EXE_release"))
+                .current_dir(dir)
+                .args(args),
+        )
+    }
+
+    fn ok(&self, dir: &Path, args: &[&str]) -> String {
+        let out = self.release(dir, args);
+        assert!(out.status.success(), "release {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    }
+
+    fn fails(&self, dir: &Path, args: &[&str]) -> String {
+        let out = self.release(dir, args);
+        assert!(!out.status.success(), "release {args:?} succeeded");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+}
+
+/// A release.yaml with one pin `up` on `remote`, written into deps.txt.
+fn pinned_yaml(name: &str, remote: &Path, prefix: &str) -> String {
+    format!(
+        r#"
+name: {name}
+version: {{ preset: cargo }}
+changelog: {{ wip_marker: WIP }}
+next: {{ bump: patch }}
+pins:
+  - name: up
+    repo: me/up
+    tag_prefix: "{prefix}"
+    remote: {remote}
+    read: {{ file: deps.txt, regex: '^up=(\S+)' }}
+    update: printf 'up=%s\ncommit=%s\n' {{tag}} {{commit}} > deps.txt
+    files: [deps.txt]
+"#,
+        remote = remote.display()
+    )
+}
+
+#[test]
+fn a_pre_release_pin_is_refused_at_rc_and_re_pinned() {
+    let w = World::new();
+    let up = w.upstream("up", "sha1", &["v1.0.0", "v1.1.0-pre"]);
+    w.releases("me/up", &[("v1.0.0", false), ("v1.1.0-pre", true)]);
+    let work = w.project(
+        "demo",
+        &pinned_yaml("Demo", &up, ""),
+        &[("deps.txt", "up=v1.1.0-pre\n")],
+    );
+
+    let pins = w.ok(&work, &["pins"]);
+    assert!(
+        pins.contains("v1.1.0-pre") && pins.contains("latest v1.0.0") && pins.contains("PRE"),
+        "{pins}"
+    );
+
+    // A plain pre-release only warns; a release candidate refuses.
+    assert!(
+        w.ok(&work, &["--yes"])
+            .contains("Warning: pin up is the pre-release v1.1.0-pre")
+    );
+    assert!(
+        w.fails(&work, &["--yes", "--rc"])
+            .contains("pin up is the pre-release v1.1.0-pre")
+    );
+
+    // A tag that is not there is refused, and nothing is committed.
+    let head = git(&work, &["rev-parse", "HEAD"]);
+    assert!(
+        w.fails(&work, &["pin", "up", "v9.9.9"])
+            .contains("has no tag v9.9.9")
+    );
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), head);
+
+    // Default: the newest final release; committed and pushed.
+    w.ok(&work, &["pin", "up"]);
+    let deps = fs::read_to_string(work.join("deps.txt")).unwrap();
+    let commit = git(&up, &["rev-parse", "v1.0.0^{commit}"]);
+    assert_eq!(deps, format!("up=v1.0.0\ncommit={commit}\n"));
+    assert_eq!(
+        git(&work, &["log", "-1", "--format=%s", "origin/dev-0.1.0"]),
+        "Pin up to v1.0.0"
+    );
+    assert!(
+        w.ok(&work, &["pin", "up"])
+            .contains("already pinned to v1.0.0")
+    );
+    w.ok(&work, &["--yes", "--rc"]);
+    w.ok(&work, &["--yes", "--release"]);
+}
+
+#[test]
+fn an_update_that_strays_commits_nothing() {
+    let w = World::new();
+    let up = w.upstream("up", "sha1", &["v1.0.0"]);
+    let yaml = pinned_yaml("Demo", &up, "").replace("> deps.txt", "> deps.txt; echo x > other.txt");
+    let work = w.project("demo", &yaml, &[("deps.txt", "up=v0.9.0\n")]);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+    assert!(
+        w.fails(&work, &["pin", "up", "v1.0.0"])
+            .contains("outside `files` (other.txt)")
+    );
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn a_sha256_upstream_gives_its_64_digit_commit() {
+    let w = World::new();
+    let up = w.upstream("up", "sha256", &["v2.0.0"]);
+    let work = w.project(
+        "demo",
+        &pinned_yaml("Demo", &up, ""),
+        &[("deps.txt", "up=v1.0.0\n")],
+    );
+    w.ok(&work, &["pin", "up", "v2.0.0"]);
+    let deps = fs::read_to_string(work.join("deps.txt")).unwrap();
+    let commit = deps
+        .lines()
+        .nth(1)
+        .unwrap()
+        .strip_prefix("commit=")
+        .unwrap();
+    assert_eq!(commit.len(), 64, "{deps}");
+    assert_eq!(commit, git(&up, &["rev-parse", "v2.0.0^{commit}"]));
+}
+
+#[test]
+fn a_sha256_project_releases() {
+    let w = World::new();
+    let up = w.upstream("up", "sha1", &["v1.0.0"]);
+    let work = w.project_in(
+        "sha256",
+        "demo",
+        &pinned_yaml("Demo", &up, ""),
+        &[("deps.txt", "up=v1.0.0\n")],
+    );
+    assert_eq!(git(&work, &["rev-parse", "--show-object-format"]), "sha256");
+    w.ok(&work, &["--yes", "--rc"]);
+    w.ok(&work, &["--yes", "--release"]);
+    assert_eq!(
+        git(&work, &["ls-remote", "--tags", "origin"])
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .len(),
+        64
+    );
+}
+
+#[test]
+fn release_refuses_what_was_not_built() {
+    let w = World::new();
+    let yaml = "name: Demo\nversion: { preset: cargo }\nchangelog: { wip_marker: WIP }\nnext: { bump: patch }\n";
+    let work = w.project("demo", yaml, &[]);
+    w.ok(&work, &["--yes", "--rc"]);
+    fs::write(work.join("late.txt"), "after the build\n").unwrap();
+    git(&work, &["add", "late.txt"]);
+    git(&work, &["commit", "-q", "-m", "late"]);
+    git(&work, &["push", "-q"]);
+    let err = w.fails(&work, &["--yes", "--release"]);
+    assert!(
+        err.contains("has changed since v0.1.0-pre was built") && err.contains("late.txt"),
+        "{err}"
+    );
+    // Re-cut, and it goes.
+    w.ok(&work, &["--yes", "--rc"]);
+    w.ok(&work, &["--yes", "--release"]);
+}
+
+/// Two projects: `up` (tags "up-v…") and `down`, which pins it.
+fn two_projects(w: &World) -> (PathBuf, PathBuf) {
+    let up_yaml = "name: Up\ntag_prefix: up-\nversion: { preset: cargo }\nchangelog: { wip_marker: WIP }\nnext: { bump: patch }\n";
+    let up = w.project("up", up_yaml, &[]);
+    let up_origin = w.path("up-origin.git");
+    let down = w.project(
+        "down",
+        &pinned_yaml("Down", &up_origin, "up-"),
+        &[("deps.txt", "up=up-v0.0.9\n")],
+    );
+    // The tag down pins today.
+    git(&up, &["tag", "up-v0.0.9", "main"]);
+    git(&up, &["push", "-q", "origin", "up-v0.0.9"]);
+    (up, down)
+}
+
+#[test]
+fn the_train_releases_upstreams_first() {
+    let w = World::new();
+    let (up, down) = two_projects(&w);
+    // Listed downstream first: the pins decide the order.
+    let train = "members:\n  - { name: down, path: down }\n  - { name: up, path: up }\n";
+    fs::write(w.path("release-train.yaml"), train).unwrap();
+    let base = w.path("");
+
+    let status = w.ok(&base, &["train", "status"]);
+    let (u, d) = (
+        status.find("up  (").unwrap(),
+        status.find("down  (").unwrap(),
+    );
+    assert!(u < d, "{status}");
+    assert!(
+        status.contains("0.1.0: not released") && status.contains("(member up)"),
+        "{status}"
+    );
+
+    let dry = w.ok(&base, &["--dry-run", "train", "run"]);
+    assert!(
+        dry.contains("down: pin up to up-v0.1.0; release --rc"),
+        "{dry}"
+    );
+
+    w.ok(&base, &["--yes", "train", "run"]);
+    assert!(git(&up, &["ls-remote", "--tags", "origin"]).contains("refs/tags/up-v0.1.0"));
+    assert!(
+        fs::read_to_string(down.join("deps.txt"))
+            .unwrap()
+            .starts_with("up=up-v0.1.0\n")
+    );
+    assert!(git(&down, &["ls-remote", "--tags", "origin"]).contains("refs/tags/v0.1.0"));
+    // Done: run again and nothing is left.
+    let again = w.ok(&base, &["--yes", "train", "run"]);
+    assert!(
+        again.contains("up: nothing to do") && again.contains("down: nothing to do"),
+        "{again}"
+    );
+}
+
+#[test]
+fn a_cycle_is_named() {
+    let w = World::new();
+    let (up, _down) = two_projects(&w);
+    // up pins down back.
+    let cyc = format!(
+        "name: Up\ntag_prefix: up-\nversion: {{ preset: cargo }}\nchangelog: {{ wip_marker: WIP }}\nnext: {{ bump: patch }}\n\
+         pins:\n  - name: down\n    repo: me/down\n    remote: {}\n    read: {{ file: back.txt, regex: '^down=(\\S+)' }}\n    \
+         update: 'true'\n    files: [back.txt]\n",
+        w.path("down-origin.git").display()
+    );
+    fs::write(up.join("release.yaml"), cyc).unwrap();
+    fs::write(
+        w.path("release-train.yaml"),
+        "members:\n  - { name: up, path: up }\n  - { name: down, path: down }\n",
+    )
+    .unwrap();
+    let err = w.fails(&w.path(""), &["train", "status"]);
+    assert!(err.contains("cycle among: up, down"), "{err}");
+}

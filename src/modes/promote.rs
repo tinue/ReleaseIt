@@ -45,6 +45,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         bail!("'{}' has no assets attached. Something went wrong building it.", ctx.pre_tag);
     }
     let pre_assets = pre.assets.len();
+    crate::pins::guard(&ctx.root, &ctx.cfg.pins, true)?;
 
     if ctx.cfg.branching == Branching::Trunk {
         tag_pre_release_commit(ctx, pre_assets)?;
@@ -71,6 +72,7 @@ fn tag_pre_release_commit(ctx: &Ctx, pre_assets: usize) -> Result<()> {
 
 /// Dev branches: squash-merge the branch into main and tag that commit.
 fn squash_merge_and_tag(ctx: &Ctx, branch: &str, pre_assets: usize) -> Result<()> {
+    require_built_tree(ctx, branch)?;
     ctx.require_confirm(&format!(
         "Promote {} ({pre_assets} assets) to {}: squash-merge '{branch}' into {}, tag, publish?",
         ctx.pre_tag, ctx.tag, ctx.cfg.main_branch
@@ -101,6 +103,24 @@ fn squash_merge_and_tag(ctx: &Ctx, branch: &str, pre_assets: usize) -> Result<()
     ctx.run("git", &["tag", &ctx.tag])?;
     ctx.run("git", &["push", "origin", &ctx.tag])?;
     ctx.run("git", &["checkout", branch])?;
+    Ok(())
+}
+
+/// What is merged must be what the pre-release was built from: the branch's
+/// files equal the -pre tag's. A commit after the last pre-release (even one
+/// that leaves the build alone) would otherwise ship unbuilt.
+fn require_built_tree(ctx: &Ctx, branch: &str) -> Result<()> {
+    ctx.run("git", &["fetch", "origin", "--quiet", &format!("refs/tags/{0}:refs/tags/{0}", ctx.pre_tag), "--force"])?;
+    let tree = |rev: &str| sh::capture("git", &["rev-parse", &format!("{rev}^{{tree}}")]);
+    let built = tree(&ctx.pre_tag).with_context(|| format!("no tag '{}' to promote", ctx.pre_tag))?;
+    if tree(branch)? != built {
+        let changed = sh::capture("git", &["diff", "--stat", &ctx.pre_tag, branch]).unwrap_or_default();
+        bail!(
+            "'{branch}' has changed since {} was built:\n{changed}\n  \
+             Re-cut the release candidate (`release --rc` or `release`) so the release is what was built.",
+            ctx.pre_tag
+        );
+    }
     Ok(())
 }
 

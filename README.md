@@ -41,6 +41,10 @@ release --build-only    checks + local build steps only (no git, GitHub or notar
 release --attach RUN    finish the pre-release with CI run RUN, started earlier
 release ios             iOS TestFlight upload            (projects with an appstore: section)
 release ios --release   App Store Connect version setup
+release pins            the releases this project pins, against their upstreams
+release pin NAME [TAG]  re-pin NAME (default: its upstream's newest release); commit, push
+release train status    several projects, in the order of their pins (release-train.yaml)
+release train run       … re-pinned and released one after the other
 ```
 
 Global options: `--dry-run` prints every state-changing action instead of
@@ -74,6 +78,9 @@ started there.
 3. **`release --release`**, once the release candidate is good. Requires the
    CHANGELOG entry to be dated and the pre-release to exist (with assets, if
    the project has build steps).
+   The branch's files must be the ones the `-pre` tag was built from: a commit
+   after the last pre-release is refused until the release candidate is re-cut,
+   so what is released is what was built.
    Squash-merges the dev branch onto main as one commit (message: "Release
    vX.Y.Z" plus the CHANGELOG section), tags `vX.Y.Z` there, and retargets the
    pre-release onto that tag **in place** (`gh release edit --tag`): same
@@ -282,6 +289,64 @@ With `branching: trunk`:
   release tag (`git switch -c calc-u-59/2.4.x calc-u-59-v2.4.0`).
 
 `branching: dev` (the default) is the cycle described above, unchanged.
+
+## Pins and the release train
+
+A project built against another project's release says so in `pins:`, one
+entry per upstream:
+
+```yaml
+pins:
+  - name: cuasm
+    repo: tinue/Calc-U-Asm            # the upstream's GitHub releases
+    tag_prefix: ""                    # the upstream's tag_prefix
+    remote: https://github.com/tinue/Calc-U-Asm.git   # its tags (this is the default)
+    read: { file: install.sh, regex: '^CUASM_RELEASE=(\S+)' }   # group 1: the pinned tag
+    update: tools/pin-cuasm.sh {tag} {commit}
+    files: [install.sh]
+```
+
+- **`release pins`** lists each pin with the upstream's newest release and
+  pre-release, flagged `PRE` (pinned to a `-pre`), `GONE` (no such tag on the
+  remote) or `STALE` (a newer release exists).
+- **`release pin NAME [TAG]`** runs `update` with `{tag}` and `{commit}` (the
+  tag's commit on `remote`, 40 or 64 hex digits for a SHA-256 repository).
+  The command writes the pin and verifies what it pinned (digests, lock
+  files), exiting non-zero on a mismatch. The change must stay within `files`
+  and `read` must then name the tag; it is committed as "Pin NAME to TAG" and
+  pushed. The working tree must be clean.
+- **Guards:** `--rc` and `--release` refuse while a pin names a `-pre` tag (it
+  moves while re-cut and is deleted at promotion) or a tag the remote does not
+  have; a plain `release` warns.
+
+Projects that pin each other are released in order by **`release train`**,
+from a `release-train.yaml` (`-f FILE` for another):
+
+```yaml
+members:
+  - { name: cuasm, path: ../Calc-U-Asm }
+  - { name: sde, path: ../../sharp/common/Sharp-Data-Exchange }
+  - { name: calc-u-1600, path: products/calc-u-1600 }   # a product directory
+  - name: site                      # no release of its own
+    path: ../Calc-U-Site
+    release: false
+    pins: [ … ]                     # as in release.yaml
+```
+
+A pin's upstream is the member whose origin is `repo` (or `remote`) and whose
+`tag_prefix` matches; it goes first. Pins to projects outside the train are
+left alone; a cycle is an error naming its members.
+
+- **`release train status`**: per member, in order, its version, whether it is
+  released, its commits since the last release (not counting ReleaseIt's own
+  bump and date commits) and its pins.
+- **`release train run [--from M] [--only M…] [--skip M…]`**: per member,
+  asking first: when a pin's upstream has a newer release, `release --next` (if
+  the member's version is released), `release pin`, then `release --rc` and
+  `release --release`; a member with nothing new is skipped. At the end it
+  offers `--next` for the members it released. Every decision is read from the
+  repositories, so after a failure fix it and run again. `--dry-run` shows the
+  plan.
 
 ## iOS / App Store
 

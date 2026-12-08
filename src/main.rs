@@ -1,8 +1,8 @@
 //! `release` — config-driven release tool. See README.md.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{ArgGroup, Parser, Subcommand};
-use releaseit::{appstore, config, ctx, modes, sh, ui, version};
+use releaseit::{appstore, config, ctx, modes, pins, sh, train, ui, version};
 use std::path::PathBuf;
 
 /// Release cycle:
@@ -12,6 +12,9 @@ use std::path::PathBuf;
 ///   release --release    promote the pre-release to "vX.Y.Z" in place (squash-merge to main)
 ///   release --next       start the next cycle: cut dev-X.Y.Z from main, bump version
 ///   release --attach RUN finish the pre-release with CI run RUN, started earlier
+///   release pins         the releases this project pins, against their upstreams
+///   release pin NAME     re-pin NAME to its upstream's newest release (or TAG)
+///   release train        several projects in the order of their pins (release-train.yaml)
 #[derive(Parser)]
 #[command(name = "release", disable_version_flag = true, verbatim_doc_comment)]
 #[command(group(ArgGroup::new("mode").args(["rc", "reopen", "release", "next", "build_only", "attach"])))]
@@ -64,6 +67,39 @@ enum Cmd {
         #[arg(long)]
         release: bool,
     },
+    /// The releases this project pins (`pins:`), against their upstreams' releases.
+    Pins,
+    /// Re-pin NAME to its upstream's newest final release, or to TAG; commit and push.
+    Pin {
+        name: String,
+        tag: Option<String>,
+    },
+    /// Release the projects of a release-train.yaml in the order of their pins.
+    Train {
+        #[command(subcommand)]
+        action: TrainAction,
+        /// The train file (default: release-train.yaml in the current directory).
+        #[arg(long, short = 'f', global = true, value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrainAction {
+    /// What each member would do; runs nothing.
+    Status,
+    /// Re-pin, release candidate and release, member by member, asking before each.
+    Run {
+        /// Start at this member (the ones before are taken as done).
+        #[arg(long, value_name = "MEMBER")]
+        from: Option<String>,
+        /// Only these members.
+        #[arg(long, value_name = "MEMBER", num_args = 1..)]
+        only: Vec<String>,
+        /// Leave these members out.
+        #[arg(long, value_name = "MEMBER", num_args = 1..)]
+        skip: Vec<String>,
+    },
 }
 
 fn main() {
@@ -75,15 +111,43 @@ fn main() {
 
 fn real_main() -> Result<()> {
     let cli = Cli::parse();
+    // The train is several projects: no release.yaml of its own.
+    if let Some(Cmd::Train { action, file }) = &cli.cmd {
+        if let Some(d) = &cli.dir {
+            std::env::set_current_dir(d)?;
+        }
+        let file = file.clone().unwrap_or_else(|| PathBuf::from(train::FILE_NAME));
+        let ui = ui::Ui { dry_run: cli.dry_run, yes: cli.yes };
+        return match action {
+            TrainAction::Status => train::status(&file),
+            TrainAction::Run { from, only, skip } => train::run(&file, &ui, from.as_deref(), only, skip),
+        };
+    }
     let root = sh::enter_repo_root(cli.dir.as_deref())?;
     let cfg = config::Config::load(&root)?;
     let version = version::VersionFile::new(&cfg.version)?.read(&root)?;
     let ctx = ctx::Ctx::new(cfg, root, version, ui::Ui { dry_run: cli.dry_run, yes: cli.yes });
 
-    if let Some(Cmd::Ios { build_only, release }) = cli.cmd {
-        let mode_flags = cli.rc || cli.reopen || cli.release || cli.next || cli.build_only || cli.attach.is_some();
-        anyhow::ensure!(!mode_flags, "put ios options after the subcommand: release ios --release");
-        return appstore::ios::run(&ctx, build_only, release);
+    let mode_flags = cli.rc || cli.reopen || cli.release || cli.next || cli.build_only || cli.attach.is_some();
+    match cli.cmd {
+        Some(Cmd::Ios { build_only, release }) => {
+            anyhow::ensure!(!mode_flags, "put ios options after the subcommand: release ios --release");
+            return appstore::ios::run(&ctx, build_only, release);
+        }
+        Some(Cmd::Pins) => {
+            anyhow::ensure!(!mode_flags, "release pins takes no mode option");
+            return pins::print_status(&ctx.root, &ctx.cfg.pins);
+        }
+        Some(Cmd::Pin { name, tag }) => {
+            anyhow::ensure!(!mode_flags, "release pin takes no mode option");
+            let pin = ctx.cfg.pins.iter().find(|p| p.name == name).with_context(|| {
+                let names: Vec<&str> = ctx.cfg.pins.iter().map(|p| p.name.as_str()).collect();
+                format!("no pin `{name}` in release.yaml (pins: {})", if names.is_empty() { "none".into() } else { names.join(", ") })
+            })?;
+            return pins::repin(&ctx.ui, &ctx.root, pin, tag.as_deref()).map(|_| ());
+        }
+        Some(Cmd::Train { .. }) => unreachable!("handled above"),
+        None => {}
     }
     if cli.next {
         modes::next::run(&ctx, cli.version.as_deref())

@@ -1,0 +1,502 @@
+//! `release train`: several projects that pin each other's releases, released
+//! in the order of their pins. A `release-train.yaml` lists the members:
+//!
+//! ```yaml
+//! members:
+//!   - { name: cuasm, path: ../Calc-U-Asm }
+//!   - { name: sde, path: ../../sharp/common/Sharp-Data-Exchange }
+//!   - { name: calc-u-1600, path: products/calc-u-1600 }
+//!   - name: site                      # no release of its own: pins only
+//!     path: ../Calc-U-Site
+//!     release: false
+//!     pins: [ ... ]                   # as in release.yaml
+//! ```
+//!
+//! A pin names its upstream by GitHub repository and tag prefix; the member
+//! with that `origin` and that `tag_prefix` is the upstream, and goes first.
+//! Pins to projects outside the train are left alone. A cycle is an error.
+//!
+//! `status` shows each member's version, whether it is released, the commits
+//! since its last release and its pins. `run` goes member by member, asking
+//! before each: re-pin to the upstreams' newest releases (a released member
+//! first starts its next version with `release --next`), then `release --rc`
+//! and `release --release`. Everything it decides comes from the repositories,
+//! so after a failure `run` again continues where it stopped.
+
+use crate::config::{Config, PinCfg};
+use crate::pins;
+use crate::sh;
+use crate::ui::Ui;
+use crate::version::VersionFile;
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const FILE_NAME: &str = "release-train.yaml";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrainFile {
+    members: Vec<MemberCfg>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberCfg {
+    name: String,
+    /// Relative to the train file.
+    path: PathBuf,
+    /// false: no release of its own (a website): its pins only, from here.
+    #[serde(default = "yes")]
+    release: bool,
+    /// The pins of a member without a release.yaml.
+    #[serde(default)]
+    pins: Vec<PinCfg>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A member, read from its repository.
+struct Member {
+    name: String,
+    root: PathBuf,
+    /// `owner/repo` of its origin (or the URL of an origin elsewhere).
+    repo: String,
+    tag_prefix: String,
+    /// None for a member without a release of its own.
+    cfg: Option<Config>,
+    pins: Vec<PinCfg>,
+}
+
+impl Member {
+    fn version(&self) -> Result<Option<String>> {
+        match &self.cfg {
+            Some(cfg) => Ok(Some(VersionFile::new(&cfg.version)?.read(&self.root)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn tag(&self, version: &str) -> String {
+        format!("{}v{version}", self.tag_prefix)
+    }
+
+    /// The member's release tags (final and `-pre`) on origin.
+    fn remote_tags(&self) -> Result<Vec<String>> {
+        let pattern = format!("refs/tags/{}v*", self.tag_prefix);
+        let out = sh::capture(
+            "git",
+            &[
+                "-C",
+                sh::path_str(&self.root)?,
+                "ls-remote",
+                "--tags",
+                "origin",
+                &pattern,
+            ],
+        )?;
+        let mut tags: Vec<String> = out
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(_, r)| {
+                r.trim_start_matches("refs/tags/")
+                    .trim_end_matches("^{}")
+                    .to_string()
+            })
+            .collect();
+        tags.dedup();
+        Ok(tags)
+    }
+
+    fn last_final(&self, tags: &[String]) -> Option<String> {
+        tags.iter()
+            .filter(|t| !pins::is_pre(t))
+            .filter_map(|t| pins::version_of(t, &self.tag_prefix).map(|v| (v, t.clone())))
+            .max()
+            .map(|(_, t)| t)
+    }
+
+    /// Commits since `tag` that touch the member's directory, leaving out
+    /// the ones ReleaseIt makes itself (version bump, release date, reopen):
+    /// a version opened by `--next` with nothing in it has none.
+    fn commits_since(&self, tag: Option<&str>) -> Result<usize> {
+        let root = sh::path_str(&self.root)?;
+        let range = tag.map_or("HEAD".to_string(), |t| format!("{t}..HEAD"));
+        // The tag may only be on origin.
+        if let Some(t) = tag {
+            let _ = sh::try_capture(
+                "git",
+                &[
+                    "-C",
+                    root,
+                    "fetch",
+                    "-q",
+                    "origin",
+                    &format!("refs/tags/{t}:refs/tags/{t}"),
+                ],
+            );
+        }
+        let subjects = sh::capture(
+            "git",
+            &["-C", root, "log", "--format=%s", &range, "--", "."],
+        )?;
+        Ok(subjects
+            .lines()
+            .filter(|s| !s.is_empty() && !is_bookkeeping(s))
+            .count())
+    }
+}
+
+/// A commit ReleaseIt makes on its own (`--next`, `--rc`, `--reopen`).
+fn is_bookkeeping(subject: &str) -> bool {
+    (subject.starts_with("Bump ") && subject.contains("version to "))
+        || (subject.starts_with("Set ") && subject.contains(" release date to "))
+        || (subject.starts_with("Reopen ") && subject.ends_with(" CHANGELOG entry"))
+}
+
+/// `owner/repo` of a GitHub remote URL.
+fn repo_of(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("git@github.com:")
+        .or_else(|| url.strip_prefix("https://github.com/"))
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))?;
+    Some(
+        rest.trim_end_matches('/')
+            .trim_end_matches(".git")
+            .to_string(),
+    )
+}
+
+fn load(file: &Path) -> Result<Vec<Member>> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let train: TrainFile =
+        serde_yaml_ng::from_str(&text).with_context(|| format!("invalid {}", file.display()))?;
+    let base = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut members: Vec<Member> = Vec::new();
+    for m in train.members {
+        if members.iter().any(|x| x.name == m.name) {
+            bail!("{}: member `{}` twice", file.display(), m.name);
+        }
+        let dir = base.join(&m.path);
+        let dir_s = sh::path_str(&dir)?;
+        let top = sh::capture("git", &["-C", dir_s, "rev-parse", "--show-toplevel"]).with_context(
+            || {
+                format!(
+                    "member {}: {} is not in a git repository",
+                    m.name,
+                    dir.display()
+                )
+            },
+        )?;
+        let has_cfg = dir.join(crate::config::FILE_NAME).is_file();
+        let root = if has_cfg {
+            std::fs::canonicalize(&dir)?
+        } else {
+            PathBuf::from(top)
+        };
+        let url = sh::capture("git", &["-C", dir_s, "remote", "get-url", "origin"])?;
+        let repo = repo_of(&url).unwrap_or(url);
+        if m.release && !m.pins.is_empty() {
+            bail!(
+                "member {}: its pins belong into its release.yaml (pins here are for `release: false`)",
+                m.name
+            );
+        }
+        let cfg = if m.release {
+            Some(Config::load(&root).with_context(|| format!("member {}", m.name))?)
+        } else {
+            None
+        };
+        for p in &m.pins {
+            p.validate()?;
+        }
+        let (tag_prefix, pins) = match &cfg {
+            Some(c) => (c.tag_prefix.clone(), c.pins.clone()),
+            None => (String::new(), m.pins),
+        };
+        members.push(Member {
+            name: m.name,
+            root,
+            repo,
+            tag_prefix,
+            cfg,
+            pins,
+        });
+    }
+    Ok(members)
+}
+
+/// The index of the member a pin points at, if it is in the train.
+fn upstream_of(members: &[Member], pin: &PinCfg) -> Option<usize> {
+    members.iter().position(|m| {
+        m.cfg.is_some()
+            && m.tag_prefix == pin.tag_prefix
+            && (m.repo.eq_ignore_ascii_case(&pin.repo)
+                || pin.remote.as_deref() == Some(m.repo.as_str()))
+    })
+}
+
+/// The members in the order of their pins (upstreams first), keeping the
+/// file's order among independent ones.
+fn order(members: &[Member]) -> Result<Vec<usize>> {
+    let deps: Vec<Vec<usize>> = members
+        .iter()
+        .map(|m| {
+            m.pins
+                .iter()
+                .filter_map(|p| upstream_of(members, p))
+                .collect()
+        })
+        .collect();
+    let mut done: Vec<usize> = Vec::new();
+    while done.len() < members.len() {
+        match (0..members.len())
+            .find(|&i| !done.contains(&i) && deps[i].iter().all(|d| done.contains(d)))
+        {
+            Some(i) => done.push(i),
+            None => {
+                let left: Vec<&str> = (0..members.len())
+                    .filter(|i| !done.contains(i))
+                    .map(|i| members[i].name.as_str())
+                    .collect();
+                bail!("the members' pins form a cycle among: {}", left.join(", "));
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// `release train status`.
+pub fn status(file: &Path) -> Result<()> {
+    let members = load(file)?;
+    for i in order(&members)? {
+        let m = &members[i];
+        println!("{}  ({})", m.name, m.root.display());
+        if let Some(v) = m.version()? {
+            let tags = m.remote_tags()?;
+            let tag = m.tag(&v);
+            let last = m.last_final(&tags);
+            let since = m.commits_since(last.as_deref())?;
+            if tags.contains(&tag) {
+                println!("  {v}: released ({tag}); {since} commit(s) since");
+            } else {
+                println!(
+                    "  {v}: not released{}; {since} commit(s) since {}",
+                    if tags.contains(&format!("{tag}-pre")) {
+                        " (pre-release exists)"
+                    } else {
+                        ""
+                    },
+                    last.as_deref().unwrap_or("the start")
+                );
+            }
+        } else {
+            println!("  no release of its own");
+        }
+        for p in &m.pins {
+            let s = pins::status(&m.root, p)?;
+            let flags = s.flags(&p.tag_prefix);
+            let up = upstream_of(&members, p).map_or("outside the train".to_string(), |u| {
+                format!("member {}", members[u].name)
+            });
+            println!(
+                "  pin {:<10} {:<24} latest {:<24} {}  ({up})",
+                p.name,
+                s.pinned,
+                s.upstream.final_tag.as_deref().unwrap_or("-"),
+                if flags.is_empty() {
+                    "ok".to_string()
+                } else {
+                    flags.join(" ")
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Run this binary on a member: `release -C <root> <args>`.
+fn release(m: &Member, args: &[&str], ui: &Ui) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut all = vec!["-C", sh::path_str(&m.root)?];
+    if ui.yes {
+        all.push("-y");
+    }
+    all.extend_from_slice(args);
+    sh::run(sh::path_str(&exe)?, &all)
+        .with_context(|| format!("member {}: `release {}` failed", m.name, args.join(" ")))
+}
+
+/// `release train run`.
+pub fn run(
+    file: &Path,
+    ui: &Ui,
+    from: Option<&str>,
+    only: &[String],
+    skip: &[String],
+) -> Result<()> {
+    let members = load(file)?;
+    for n in only
+        .iter()
+        .chain(skip)
+        .chain(from.map(String::from).as_ref())
+    {
+        if !members.iter().any(|m| &m.name == n) {
+            bail!("no member `{n}` in {}", file.display());
+        }
+    }
+    let ordered = order(&members)?;
+    let start = from.map_or(0, |f| {
+        ordered
+            .iter()
+            .position(|&i| members[i].name == f)
+            .unwrap_or(0)
+    });
+    // The tag each member released in this run (under --dry-run: would release).
+    let mut released: BTreeMap<usize, String> = BTreeMap::new();
+    let mut next_candidates = Vec::new();
+    for &i in &ordered[start..] {
+        let m = &members[i];
+        if (!only.is_empty() && !only.contains(&m.name)) || skip.contains(&m.name) {
+            println!("— {}: left out", m.name);
+            continue;
+        }
+        println!("\n=== {} ===", m.name);
+        // What to pin: the upstreams in the train, at their newest release.
+        let mut repins = Vec::new();
+        for p in &m.pins {
+            let Some(u) = upstream_of(&members, p) else {
+                continue;
+            };
+            let target = match released.get(&u) {
+                Some(t) => Some(t.clone()),
+                None => pins::upstream(p)?.final_tag,
+            };
+            if let Some(t) = target
+                && pins::pinned(&m.root, p)? != t
+            {
+                repins.push((p, t));
+            }
+        }
+        let version = m.version()?;
+        let tags = if m.cfg.is_some() {
+            m.remote_tags()?
+        } else {
+            Vec::new()
+        };
+        let is_released = version.as_ref().is_some_and(|v| tags.contains(&m.tag(v)));
+        // Unreleased, but nothing in it since the last release: an empty
+        // version `--next` opened (a -pre of it does not count as work).
+        let has_work =
+            m.cfg.is_some() && !is_released && m.commits_since(m.last_final(&tags).as_deref())? > 0;
+        if repins.is_empty() && !has_work {
+            let why = if is_released {
+                " (released, its pins current)"
+            } else if m.cfg.is_some() {
+                " (no changes since its last release)"
+            } else {
+                ""
+            };
+            println!("{}: nothing to do{why}", m.name);
+            continue;
+        }
+        let mut plan = Vec::new();
+        if is_released {
+            plan.push("start its next version (release --next)".to_string());
+        }
+        plan.extend(repins.iter().map(|(p, t)| format!("pin {} to {t}", p.name)));
+        if m.cfg.is_some() {
+            plan.push("release --rc, then release --release".to_string());
+        }
+        println!("{}: {}", m.name, plan.join("; "));
+        if ui.dry_run {
+            if let Some(v) = &version {
+                released.insert(
+                    i,
+                    if is_released {
+                        format!("{}v<next of {v}>", m.tag_prefix)
+                    } else {
+                        m.tag(v)
+                    },
+                );
+            }
+            continue;
+        }
+        if !ui.confirm(&format!("Go on with {}?", m.name))? {
+            bail!(
+                "stopped before {}; `release train run --from {}` continues there",
+                m.name,
+                m.name
+            );
+        }
+        if is_released {
+            release(m, &["--next"], ui)?;
+        }
+        for (p, t) in &repins {
+            if m.cfg.is_some() {
+                release(m, &["pin", &p.name, t], ui)?;
+            } else {
+                pins::repin(ui, &m.root, p, Some(t))?;
+            }
+        }
+        if m.cfg.is_some() {
+            release(m, &["--rc"], ui)?;
+            release(m, &["--release"], ui)?;
+            let v = m.version()?.unwrap_or_default();
+            released.insert(i, m.tag(&v));
+            if m.cfg
+                .as_ref()
+                .is_some_and(|c| c.branching == crate::config::Branching::Dev)
+            {
+                next_candidates.push(i);
+            }
+        }
+    }
+    if ui.dry_run {
+        println!("\n[dry-run] nothing was changed.");
+        return Ok(());
+    }
+    let list: Vec<&str> = released.values().map(String::as_str).collect();
+    println!(
+        "\nTrain done. Released: {}",
+        if list.is_empty() {
+            "nothing".to_string()
+        } else {
+            list.join(", ")
+        }
+    );
+    for i in next_candidates {
+        let m = &members[i];
+        if ui.confirm(&format!(
+            "Start {}'s next version (release --next)?",
+            m.name
+        ))? {
+            release(m, &["--next"], ui)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_urls() {
+        assert_eq!(
+            repo_of("git@github.com:tinue/Calc-U-Asm.git").as_deref(),
+            Some("tinue/Calc-U-Asm")
+        );
+        assert_eq!(
+            repo_of("https://github.com/tinue/Calc-U").as_deref(),
+            Some("tinue/Calc-U")
+        );
+        assert_eq!(repo_of("/tmp/origin.git"), None);
+    }
+}

@@ -43,6 +43,7 @@ impl FakeGh {
         out
     }
 
+    #[allow(dead_code)] // not every test file reads the log
     pub fn log(&self) -> String {
         fs::read_to_string(self.state.join("log")).unwrap_or_default()
     }

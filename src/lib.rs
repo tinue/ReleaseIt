@@ -9,6 +9,8 @@ pub mod gh;
 pub mod git;
 pub mod install;
 pub mod modes;
+pub mod pins;
 pub mod sh;
+pub mod train;
 pub mod ui;
 pub mod version;
