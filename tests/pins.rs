@@ -427,3 +427,59 @@ fn a_cycle_is_named() {
     let err = w.fails(&w.path(""), &["train", "status"]);
     assert!(err.contains("cycle among: up, down"), "{err}");
 }
+
+/// Two trunk products in one repository pin the same vendored library: the
+/// first re-pins it, and the second, already pinned by that, is released too.
+#[test]
+fn products_sharing_a_vendored_pin_are_both_released() {
+    let w = World::new();
+    // The upstream is a member: released in the train, v0.1.0.
+    let up_yaml = "name: Up\nversion: { preset: cargo }\nchangelog: { wip_marker: WIP }\nnext: { bump: patch }\n";
+    w.project("up", up_yaml, &[]);
+    let up = w.path("up-origin.git");
+    let remote = w.path("mono-origin.git");
+    let work = w.path("mono");
+    git(w.tmp.path(), &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()]);
+    git(w.tmp.path(), &["clone", "-q", remote.to_str().unwrap(), work.to_str().unwrap()]);
+    git(&work, &["config", "user.email", "t@example.com"]);
+    git(&work, &["config", "user.name", "Test"]);
+    git(&work, &["checkout", "-q", "-b", "main"]);
+    fs::create_dir_all(work.join("vendor/lib")).unwrap();
+    fs::write(work.join("vendor/lib/TAG"), "v1.0.0\n").unwrap();
+    for p in ["a", "b"] {
+        let dir = work.join("products").join(p);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{p}\"\nversion = \"0.1.0\"\n")).unwrap();
+        fs::write(dir.join("CHANGELOG.md"), "# Changelog\n\n## [0.1.0] - WIP\n\n- **Feature** first\n").unwrap();
+        fs::write(
+            dir.join("release.yaml"),
+            format!(
+                "name: {p}\ntag_prefix: {p}-\nbranching: trunk\nversion: {{ preset: cargo }}\n\
+                 changelog: {{ wip_marker: WIP }}\nnext: {{ bump: patch }}\nrelease: {{ latest: false }}\n\
+                 pins:\n  - name: lib\n    repo: me/up\n    remote: {}\n\
+                 \x20   read: {{ file: ../../vendor/lib/TAG, regex: '^(\\S+)' }}\n\
+                 \x20   update: echo {{tag}} > ../../vendor/lib/TAG\n    files: [../../vendor/lib/]\n",
+                up.display()
+            ),
+        )
+        .unwrap();
+    }
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-q", "-m", "init"]);
+    git(&work, &["push", "-q", "-u", "origin", "main"]);
+    // Both released once, before the upstream's new release.
+    for p in ["a", "b"] {
+        git(&work, &["tag", &format!("{p}-v0.0.1")]);
+    }
+    git(&work, &["push", "-q", "--tags"]);
+    fs::write(
+        w.path("release-train.yaml"),
+        "members:\n  - { name: a, path: mono/products/a }\n  - { name: b, path: mono/products/b }\n  - { name: up, path: up }\n",
+    )
+    .unwrap();
+
+    w.ok(&w.path(""), &["--yes", "train", "run"]);
+    assert_eq!(fs::read_to_string(work.join("vendor/lib/TAG")).unwrap(), "v0.1.0\n");
+    let tags = git(&work, &["ls-remote", "--tags", "origin"]);
+    assert!(tags.contains("refs/tags/a-v0.1.0") && tags.contains("refs/tags/b-v0.1.0"), "{tags}");
+}

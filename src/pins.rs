@@ -322,7 +322,7 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
     let allowed: Vec<String> = pin
         .files
         .iter()
-        .map(|f| format!("{prefix}{}", f.display()))
+        .map(|f| repo_path(&prefix, f))
         .collect();
     let changed = changed_paths(root)?;
     let outside: Vec<&String> = changed
@@ -372,6 +372,22 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
     Ok(Some(tag))
 }
 
+/// `file` (relative to a project directory `prefix` deep in its repository,
+/// and possibly leaving it with `..`) as git names it: from the top.
+pub fn repo_path(prefix: &str, file: &Path) -> String {
+    let mut parts: Vec<String> = prefix.split('/').filter(|s| !s.is_empty()).map(String::from).collect();
+    for c in file.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            _ => {}
+        }
+    }
+    parts.join("/")
+}
+
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -409,5 +425,7 @@ mod tests {
         assert_eq!(s("v0.8.0", Some("v0.10.0"), true).flags(""), ["STALE"]);
         assert_eq!(s("v0.10.0-pre", Some("v0.9.0"), true).flags(""), ["PRE"]);
         assert!(check_tag("v1.0.0; rm -rf /").is_err() && check_tag("calc-u-1600-v1.0.0").is_ok());
+        assert_eq!(repo_path("products/a/", Path::new("../../vendor/x/")), "vendor/x");
+        assert_eq!(repo_path("", Path::new("./Cargo.lock")), "Cargo.lock");
     }
 }

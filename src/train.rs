@@ -138,10 +138,12 @@ impl Member {
                 ],
             );
         }
-        let subjects = sh::capture(
-            "git",
-            &["-C", root, "log", "--format=%s", &range, "--", "."],
-        )?;
+        // The member's directory and what its pins write (a library vendored
+        // beside several products: a re-pin there is work for each of them).
+        let mut args: Vec<String> = ["-C", root, "log", "--format=%s", &range, "--", "."].map(String::from).to_vec();
+        args.extend(self.pins.iter().flat_map(|p| p.files.iter().map(|f| f.display().to_string())));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let subjects = sh::capture("git", &args)?;
         Ok(subjects
             .lines()
             .filter(|s| !s.is_empty() && !is_bookkeeping(s))
