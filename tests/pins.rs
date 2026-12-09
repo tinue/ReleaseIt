@@ -574,9 +574,13 @@ fn local_check_and_strict_and_the_trains_pre_flight() {
     w.ok(&base, &["train", "local", "--strict"]);
 
     // Dirty: --check refuses before building anything, and so does `run`.
+    fs::write(up.join("README.md"), "changed\n").unwrap();
+    let err = w.fails(&base, &["train", "local", "--check"]);
+    assert!(err.contains("not clean") && err.contains("up: uncommitted changes: README.md"), "{err}");
+    git(&up, &["checkout", "README.md"]);
     fs::write(up.join("wip.txt"), "x").unwrap();
     let err = w.fails(&base, &["train", "local", "--check"]);
-    assert!(err.contains("not clean") && err.contains("up: uncommitted changes: wip.txt"), "{err}");
+    assert!(err.contains("up: uncommitted changes: wip.txt"), "{err}");
     let err = w.fails(&base, &["--yes", "train", "run"]);
     assert!(err.contains("the train does not start") && err.contains("up: uncommitted changes"), "{err}");
     assert!(!git(&up, &["ls-remote", "--tags", "origin"]).contains("up-v0.1.0"));

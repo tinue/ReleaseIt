@@ -177,7 +177,11 @@ pub fn checkout_problems(dir: &std::path::Path, level: Strictness) -> Result<Vec
     }
     let status = sh::capture("git", &["-C", d, "status", "--porcelain"])?;
     if !status.is_empty() {
-        let files: Vec<&str> = status.lines().map(|l| l.get(3..).unwrap_or(l)).collect();
+        // "XY path"; the captured output is trimmed, so the first line may have lost X's space.
+        let files: Vec<&str> = status
+            .lines()
+            .map(|l| l.trim_start().split_once(' ').map_or(l, |(_, p)| p.trim_start()))
+            .collect();
         let more = if files.len() > 5 { format!(" and {} more", files.len() - 5) } else { String::new() };
         problems.push(format!("uncommitted changes: {}{more}", files[..files.len().min(5)].join(", ")));
     }
