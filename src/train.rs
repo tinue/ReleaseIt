@@ -24,9 +24,15 @@
 //! before each: re-pin to the upstreams' newest releases (a released member
 //! first starts its next version with `release --next`), then `release --rc`
 //! and `release --release`. Everything it decides comes from the repositories,
-//! so after a failure `run` again continues where it stopped.
+//! so after a failure `run` again continues where it stopped. Before it starts,
+//! every member it may release or re-pin must be clean and pushed.
+//!
+//! `local` builds the members from their checkouts instead, in the same order:
+//! each pin's `local` command with the upstream's path, then `local_build`. No
+//! git, no GitHub; `--check` wants every member clean, `--strict` also pushed.
 
 use crate::config::{Config, PinCfg};
+use crate::git::{self, Strictness};
 use crate::pins;
 use crate::sh;
 use crate::ui::Ui;
@@ -409,6 +415,114 @@ fn pin_member(m: &Member, repins: &[(&PinCfg, String)], ui: &Ui) -> Result<()> {
     Ok(())
 }
 
+/// The members to work on, in train order: from `from` on, `only` (if
+/// given) and not `skip`, as member names (groups expanded).
+fn select(
+    members: &[Member],
+    groups: &Groups,
+    file: &Path,
+    from: Option<&str>,
+    only: &[String],
+    skip: &[String],
+) -> Result<Vec<usize>> {
+    let only = expand(only, members, groups, file)?;
+    let skip = expand(skip, members, groups, file)?;
+    if let Some(f) = from
+        && !members.iter().any(|m| m.name == f)
+    {
+        bail!("no member `{f}` in {}", file.display());
+    }
+    let ordered = order(members)?;
+    let start = from.map_or(0, |f| ordered.iter().position(|&i| members[i].name == f).unwrap_or(0));
+    Ok(ordered[start..]
+        .iter()
+        .copied()
+        .filter(|&i| (only.is_empty() || only.contains(&members[i].name)) && !skip.contains(&members[i].name))
+        .collect())
+}
+
+/// Every problem that keeps the members `picked` from `level`, as one error
+/// listing them all. Products in one repository are checked once.
+fn check_members(members: &[Member], picked: &[usize], level: Strictness, what: &str) -> Result<()> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut problems = Vec::new();
+    for &i in picked {
+        let m = &members[i];
+        let top = sh::capture("git", &["-C", sh::path_str(&m.root)?, "rev-parse", "--show-toplevel"])?;
+        if seen.contains(&top) {
+            continue;
+        }
+        seen.push(top.clone());
+        for p in git::checkout_problems(Path::new(&top), level)? {
+            problems.push(format!("  {}: {p}", m.name));
+        }
+    }
+    if !problems.is_empty() {
+        bail!("{what}:\n{}", problems.join("\n"));
+    }
+    Ok(())
+}
+
+/// `release train local`: the members built from their checkouts, upstreams
+/// first. A pin's `local` command gets the upstream member's path as
+/// `{path}`; pins to projects outside the train have none to get.
+pub fn local(
+    file: &Path,
+    ui: &Ui,
+    level: Strictness,
+    from: Option<&str>,
+    only: &[String],
+    skip: &[String],
+) -> Result<()> {
+    let (members, groups) = load_all(file)?;
+    let picked = select(&members, &groups, file, from, only, skip)?;
+    if level > Strictness::None {
+        let what = if level == Strictness::Pushed { "not clean and pushed" } else { "not clean" };
+        check_members(&members, &picked, level, what)?;
+        println!("All members {}.", if level == Strictness::Pushed { "clean and pushed" } else { "clean" });
+    }
+    let mut built = Vec::new();
+    for &i in &picked {
+        let m = &members[i];
+        let mut steps = Vec::new();
+        for p in &m.pins {
+            if let (Some(cmd), Some(u)) = (&p.local, upstream_of(&members, p)) {
+                steps.push(cmd.replace("{path}", &sh::quote(sh::path_str(&members[u].root)?)));
+            }
+        }
+        if let Some(cfg) = &m.cfg {
+            steps.extend(cfg.local_build.iter().cloned());
+        }
+        if steps.is_empty() {
+            println!("— {}: nothing to build locally", m.name);
+            continue;
+        }
+        println!("\n=== {} ===", m.name);
+        for s in &steps {
+            if ui.dry_run {
+                println!("[dry-run] in {}: {s}", m.root.display());
+            } else {
+                println!("$ {s}");
+                sh::run_shell_in(&m.root, s).with_context(|| format!("member {}", m.name))?;
+            }
+        }
+        built.push(i);
+    }
+    if ui.dry_run {
+        println!("\n[dry-run] nothing was built.");
+        return Ok(());
+    }
+    println!("\nBuilt locally:");
+    for i in built {
+        let m = &members[i];
+        let root = sh::path_str(&m.root)?;
+        let head = sh::capture("git", &["-C", root, "rev-parse", "HEAD"])?;
+        let dirty = !sh::capture("git", &["-C", root, "status", "--porcelain"])?.is_empty();
+        println!("  {:<14} {} {}", m.name, git::short(&head), if dirty { "dirty" } else { "clean" });
+    }
+    Ok(())
+}
+
 /// `release train run`.
 pub fn run(
     file: &Path,
@@ -419,14 +533,14 @@ pub fn run(
     pin_only: &[String],
 ) -> Result<()> {
     let (members, groups) = load_all(file)?;
+    let picked = select(&members, &groups, file, from, only, skip)?;
     let only = &expand(only, &members, &groups, file)?;
     let skip = &expand(skip, &members, &groups, file)?;
     let pin_only = &expand(pin_only, &members, &groups, file)?;
-    if let Some(f) = from
-        && !members.iter().any(|m| m.name == f)
-    {
-        bail!("no member `{f}` in {}", file.display());
-    }
+    // Pre-flight: what the train may commit, push or release is clean and
+    // pushed, before it changes anything.
+    let releasing: Vec<usize> = picked.iter().copied().filter(|&i| members[i].cfg.is_some()).collect();
+    check_members(&members, &releasing, Strictness::Pushed, "the train does not start; not clean and pushed")?;
     let ordered = order(&members)?;
     let start = from.map_or(0, |f| {
         ordered

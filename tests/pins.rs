@@ -522,3 +522,81 @@ fn products_sharing_a_vendored_pin_are_both_released() {
     let tags = git(&work, &["ls-remote", "--tags", "origin"]);
     assert!(tags.contains("refs/tags/a-v0.1.0") && tags.contains("refs/tags/b-v0.1.0"), "{tags}");
 }
+
+/// `two_projects` with local steps that log to `../log` (outside both
+/// checkouts), committed and pushed.
+fn two_local_projects(w: &World) -> (PathBuf, PathBuf) {
+    let (up, down) = two_projects(w);
+    let mut up_yaml = fs::read_to_string(up.join("release.yaml")).unwrap();
+    up_yaml.push_str("local_build: ['echo built-up >> ../log']\n");
+    fs::write(up.join("release.yaml"), up_yaml).unwrap();
+    let mut down_yaml = pinned_yaml("Down", &w.path("up-origin.git"), "up-");
+    down_yaml.push_str("    local: echo pin {path} >> ../log\nlocal_build: ['echo built-down >> ../log']\n");
+    fs::write(down.join("release.yaml"), down_yaml).unwrap();
+    for dir in [&up, &down] {
+        git(dir, &["commit", "-q", "-am", "local steps"]);
+        git(dir, &["push", "-q"]);
+    }
+    fs::write(
+        w.path("release-train.yaml"),
+        "members:\n  - { name: down, path: down }\n  - { name: up, path: up }\n",
+    )
+    .unwrap();
+    (up, down)
+}
+
+#[test]
+fn local_builds_upstreams_first_with_their_paths() {
+    let w = World::new();
+    let (up, _down) = two_local_projects(&w);
+    let dry = w.ok(&w.path(""), &["--dry-run", "train", "local"]);
+    assert!(dry.contains("[dry-run] nothing was built") && !w.path("log").exists(), "{dry}");
+    // Dirty trees are built as they are.
+    fs::write(up.join("wip.txt"), "x").unwrap();
+    let out = w.ok(&w.path(""), &["train", "local"]);
+    let up_root = fs::canonicalize(&up).unwrap();
+    assert_eq!(
+        fs::read_to_string(w.path("log")).unwrap(),
+        format!("built-up\npin {}\nbuilt-down\n", up_root.display())
+    );
+    assert!(out.contains("Built locally:") && out.contains("dirty") && out.contains("clean"), "{out}");
+    // Only `down`: the upstream's checkout is used, not built.
+    fs::remove_file(w.path("log")).unwrap();
+    w.ok(&w.path(""), &["train", "local", "--only", "down"]);
+    assert_eq!(fs::read_to_string(w.path("log")).unwrap(), format!("pin {}\nbuilt-down\n", up_root.display()));
+}
+
+#[test]
+fn local_check_and_strict_and_the_trains_pre_flight() {
+    let w = World::new();
+    let (up, down) = two_local_projects(&w);
+    let base = w.path("");
+    w.ok(&base, &["train", "local", "--strict"]);
+
+    // Dirty: --check refuses before building anything, and so does `run`.
+    fs::write(up.join("wip.txt"), "x").unwrap();
+    let err = w.fails(&base, &["train", "local", "--check"]);
+    assert!(err.contains("not clean") && err.contains("up: uncommitted changes: wip.txt"), "{err}");
+    let err = w.fails(&base, &["--yes", "train", "run"]);
+    assert!(err.contains("the train does not start") && err.contains("up: uncommitted changes"), "{err}");
+    assert!(!git(&up, &["ls-remote", "--tags", "origin"]).contains("up-v0.1.0"));
+    // Leaving the dirty member out lets the rest through.
+    w.ok(&base, &["train", "local", "--check", "--skip", "up"]);
+    fs::remove_file(up.join("wip.txt")).unwrap();
+
+    // Committed, not pushed: --check passes, --strict refuses.
+    fs::write(down.join("more.txt"), "x").unwrap();
+    git(&down, &["add", "more.txt"]);
+    git(&down, &["commit", "-q", "-m", "more"]);
+    w.ok(&base, &["train", "local", "--check"]);
+    let err = w.fails(&base, &["train", "local", "--strict"]);
+    assert!(err.contains("down: 1 unpushed commit(s) on 'dev-0.1.0'"), "{err}");
+    assert!(w.fails(&base, &["--dry-run", "train", "run"]).contains("the train does not start"));
+    git(&down, &["push", "-q"]);
+    w.ok(&base, &["train", "local", "--strict"]);
+
+    // Behind its upstream.
+    git(&down, &["reset", "-q", "--hard", "HEAD~1"]);
+    let err = w.fails(&base, &["train", "local", "--strict"]);
+    assert!(err.contains("down: 'dev-0.1.0' is 1 commit(s) behind 'origin/dev-0.1.0'"), "{err}");
+}

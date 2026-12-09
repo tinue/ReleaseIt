@@ -15,6 +15,7 @@ use std::path::PathBuf;
 ///   release pins         the releases this project pins, against their upstreams
 ///   release pin NAME     re-pin NAME to its upstream's newest release (or TAG)
 ///   release train        several projects in the order of their pins (release-train.yaml)
+///   release train local  … built from their checkouts (--check: clean, --strict: and pushed)
 #[derive(Parser)]
 #[command(name = "release", disable_version_flag = true, verbatim_doc_comment)]
 #[command(group(ArgGroup::new("mode").args(["rc", "reopen", "release", "next", "build_only", "attach"])))]
@@ -103,6 +104,24 @@ enum TrainAction {
         #[arg(long, value_name = "MEMBER", num_args = 1..)]
         pin_only: Vec<String>,
     },
+    /// Build the members from their checkouts, upstreams first: no git, no GitHub.
+    Local {
+        /// First require every member to have no uncommitted changes.
+        #[arg(long, conflicts_with = "strict")]
+        check: bool,
+        /// First require every member to be clean and pushed (what `run` checks).
+        #[arg(long)]
+        strict: bool,
+        /// Start at this member.
+        #[arg(long, value_name = "MEMBER")]
+        from: Option<String>,
+        /// Only these members (or groups).
+        #[arg(long, value_name = "MEMBER", num_args = 1..)]
+        only: Vec<String>,
+        /// Leave these members (or groups) out.
+        #[arg(long, value_name = "MEMBER", num_args = 1..)]
+        skip: Vec<String>,
+    },
 }
 
 fn main() {
@@ -125,6 +144,17 @@ fn real_main() -> Result<()> {
             TrainAction::Status => train::status(&file),
             TrainAction::Run { from, only, skip, pin_only } => {
                 train::run(&file, &ui, from.as_deref(), only, skip, pin_only)
+            }
+            TrainAction::Local { check, strict, from, only, skip } => {
+                use releaseit::git::Strictness;
+                let level = if *strict {
+                    Strictness::Pushed
+                } else if *check {
+                    Strictness::Clean
+                } else {
+                    Strictness::None
+                };
+                train::local(&file, &ui, level, from.as_deref(), only, skip)
             }
         };
     }

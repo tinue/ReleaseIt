@@ -142,3 +142,26 @@ pub fn make_executable(path: &Path) -> Result<()> {
 pub fn path_str(p: &Path) -> Result<&str> {
     p.to_str().with_context(|| format!("non-UTF-8 path: {}", p.display()))
 }
+
+/// Run the shell command `script` (`sh -c`) in `dir` with inherited stdio;
+/// error if it fails.
+pub fn run_shell_in(dir: &Path, script: &str) -> Result<()> {
+    let status = Command::new("sh")
+        .args(["-c", script])
+        .current_dir(dir)
+        .status()
+        .context("failed to start `sh`")?;
+    if !status.success() {
+        bail!("`{script}` failed ({status}) in {}", dir.display());
+    }
+    Ok(())
+}
+
+/// `s` quoted for a POSIX shell.
+pub fn quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:,=@".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}

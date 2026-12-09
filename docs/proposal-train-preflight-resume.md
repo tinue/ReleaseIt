@@ -38,7 +38,8 @@ Calc-U emulators.
 nothing if any check fails. It reports every problem in one list:
 
 - the right branch (dev branching: not main; trunk: main or a maintenance
-  branch), a clean tree, in sync with origin, and for dev branching
+  branch), a clean tree, in sync with origin (**done**: clean and in sync, shared
+  with `release train local --strict`), and for dev branching
   fast-forwardable into main;
 - a member that needs a re-pin but whose version is already released:
   refused with "run `release --next` in <member>", where today the train runs

@@ -45,6 +45,7 @@ release pins            the releases this project pins, against their upstreams
 release pin NAME [TAG]  re-pin NAME (default: its upstream's newest release); commit, push
 release train status    several projects, in the order of their pins (release-train.yaml)
 release train run       … re-pinned and released one after the other
+release train local     … built from their checkouts (--check, --strict)
 ```
 
 Global options: `--dry-run` prints every state-changing action instead of
@@ -354,7 +355,34 @@ left alone; a cycle is an error naming its members.
   never changed: `run` prints its pins' update commands, to be run within its
   own publishing procedure (a website that publishes on push). Every decision is read from the
   repositories, so after a failure fix it and run again. `--dry-run` shows the
-  plan.
+  plan. Before anything else, every member it may release or re-pin must be
+  clean and pushed (as `local --strict` checks); otherwise it lists every
+  problem and starts nothing.
+- **`release train local [--check | --strict] [--from M] [--only M…] [--skip M…]`**:
+  builds the members from their checkouts, in train order, to try a change in
+  an upstream with its downstreams before any release. Per member: each pin's
+  `local` command, with `{path}` the upstream member's absolute path (pins to
+  projects outside the train have none), then the member's `local_build`
+  commands, all from its root. No git, no GitHub, no prompts; the first failing
+  command stops it, and the summary lists each member's HEAD and whether it is
+  dirty. A member with `--only` uses its upstreams' checkouts as they are,
+  without building them. By default the checkouts are built as they are;
+  `--check` first requires every selected member to have no uncommitted
+  changes, `--strict` also that its branch is pushed and not behind its
+  upstream (fetched). A strict local build used the commits a following
+  `release train run` releases.
+
+  ```yaml
+  pins:
+    - name: cuasm
+      # … as above
+      local: tools/pin-cuasm.sh --local {path}   # point at the checkout
+  local_build: [tools/build-local.sh]            # then build against it
+  ```
+
+  The commands write only git-ignored files (a `target/` directory, a local
+  build directory): a pin's files stay as they are, so a local build never
+  reaches a commit or a release.
 
 ## iOS / App Store
 

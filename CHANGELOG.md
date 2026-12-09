@@ -7,6 +7,8 @@
 - **What is released is what was built**: `release --release` refuses a dev branch whose files differ from the `-pre` tag's, until the release candidate is re-cut.
 - **`release train status|run`**: the projects of a `release-train.yaml`, in the order of their pins: re-pinned, release candidate and release, one after the other, resumable.
 - **Train groups and `--pin-only`**: `groups:` in `release-train.yaml` names sets of members for `--only`, `--skip` and `--pin-only`; `--pin-only` re-pins members to what the train released and releases none of them.
+- **`release train local`**: builds the train's members from their checkouts, upstreams first, with no git or GitHub: each pin's new `local` command gets the upstream's path, then the member's new `local_build` commands run. `--check` first requires every member to be clean, `--strict` also pushed.
+- **The train checks before it starts**: `release train run` refuses to start while a member it may release or re-pin has uncommitted changes, unpushed commits or is behind its upstream, and lists them all.
 
 ## [0.4.0] - 2026-12-05
 

@@ -154,3 +154,60 @@ pub fn branch_exists_local(name: &str) -> bool {
 pub fn branch_exists_remote(name: &str) -> bool {
     sh::succeeds("git", &["ls-remote", "--exit-code", "--heads", "origin", name])
 }
+
+/// How much `release train local` asks of the members' checkouts, and
+/// `release train run` (always `Pushed`) before it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Strictness {
+    /// Build the checkouts as they are.
+    None,
+    /// No uncommitted changes (staged, unstaged or untracked, not ignored).
+    Clean,
+    /// Clean, and the branch is what its upstream on the remote has (fetched).
+    Pushed,
+}
+
+/// What keeps the repository at `dir` from `level`, one line per problem;
+/// empty when nothing does. `Pushed` fetches the branch's upstream.
+pub fn checkout_problems(dir: &std::path::Path, level: Strictness) -> Result<Vec<String>> {
+    let d = sh::path_str(dir)?;
+    let mut problems = Vec::new();
+    if level == Strictness::None {
+        return Ok(problems);
+    }
+    let status = sh::capture("git", &["-C", d, "status", "--porcelain"])?;
+    if !status.is_empty() {
+        let files: Vec<&str> = status.lines().map(|l| l.get(3..).unwrap_or(l)).collect();
+        let more = if files.len() > 5 { format!(" and {} more", files.len() - 5) } else { String::new() };
+        problems.push(format!("uncommitted changes: {}{more}", files[..files.len().min(5)].join(", ")));
+    }
+    if level < Strictness::Pushed {
+        return Ok(problems);
+    }
+    let branch = sh::capture("git", &["-C", d, "rev-parse", "--abbrev-ref", "HEAD"])?;
+    if branch == "HEAD" {
+        problems.push("not on a branch (detached HEAD)".to_string());
+        return Ok(problems);
+    }
+    let Some(up) = sh::try_capture("git", &["-C", d, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        .filter(|u| !u.is_empty())
+    else {
+        problems.push(format!("'{branch}' has no upstream: git push -u origin {branch}"));
+        return Ok(problems);
+    };
+    let (remote, remote_branch) = up.split_once('/').unwrap_or(("origin", &up));
+    if !sh::succeeds("git", &["-C", d, "fetch", "-q", remote, remote_branch]) {
+        problems.push(format!("cannot fetch '{up}'"));
+        return Ok(problems);
+    }
+    let counts = sh::capture("git", &["-C", d, "rev-list", "--left-right", "--count", "HEAD...@{u}"])?;
+    let mut n = counts.split_whitespace().map(|x| x.parse::<u64>().unwrap_or(0));
+    let (ahead, behind) = (n.next().unwrap_or(0), n.next().unwrap_or(0));
+    if ahead > 0 {
+        problems.push(format!("{ahead} unpushed commit(s) on '{branch}'"));
+    }
+    if behind > 0 {
+        problems.push(format!("'{branch}' is {behind} commit(s) behind '{up}'"));
+    }
+    Ok(problems)
+}

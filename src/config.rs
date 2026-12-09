@@ -47,6 +47,11 @@ pub struct Config {
     /// Releases of other projects this one is built against; see `pins.rs`.
     #[serde(default)]
     pub pins: Vec<PinCfg>,
+    /// Shell commands `release train local` runs in the project root after
+    /// its pins' `local` commands: the project built against its upstreams'
+    /// checkouts. They write only git-ignored files.
+    #[serde(default)]
+    pub local_build: Vec<String>,
 }
 
 /// One release of another project this one pins (a git tag in a dependency
@@ -74,6 +79,11 @@ pub struct PinCfg {
     /// The files and directories `update` may change; committed as
     /// "Pin <name> to <tag>".
     pub files: Vec<PathBuf>,
+    /// Shell command `release train local` runs from the project root to
+    /// point the project at the upstream's checkout, `{path}` (its absolute
+    /// path), instead of the pinned release. It writes only git-ignored
+    /// files: the pin itself is never changed.
+    pub local: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
