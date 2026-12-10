@@ -467,11 +467,9 @@ fn a_cycle_is_named() {
     assert!(err.contains("cycle among: up, down"), "{err}");
 }
 
-/// Two trunk products in one repository pin the same vendored library: the
-/// first re-pins it, and the second, already pinned by that, is released too.
-#[test]
-fn products_sharing_a_vendored_pin_are_both_released() {
-    let w = World::new();
+/// A repository `mono` with two trunk products `a` and `b` at 0.1.0 that pin
+/// the member `up`'s releases into one vendored file, vendor/lib/TAG (v1.0.0).
+fn vendored_products(w: &World) -> PathBuf {
     // The upstream is a member: released in the train, v0.1.0.
     let up_yaml = "name: Up\nversion: { preset: cargo }\nchangelog: { wip_marker: WIP }\nnext: { bump: patch }\n";
     w.project("up", up_yaml, &[]);
@@ -506,21 +504,72 @@ fn products_sharing_a_vendored_pin_are_both_released() {
     git(&work, &["add", "."]);
     git(&work, &["commit", "-q", "-m", "init"]);
     git(&work, &["push", "-q", "-u", "origin", "main"]);
-    // Both released once, before the upstream's new release.
-    for p in ["a", "b"] {
-        git(&work, &["tag", &format!("{p}-v0.0.1")]);
-    }
-    git(&work, &["push", "-q", "--tags"]);
     fs::write(
         w.path("release-train.yaml"),
         "members:\n  - { name: a, path: mono/products/a }\n  - { name: b, path: mono/products/b }\n  - { name: up, path: up }\n",
     )
     .unwrap();
+    work
+}
+
+/// Two trunk products in one repository pin the same vendored library: the
+/// first re-pins it, and the second, already pinned by that, is released too.
+#[test]
+fn products_sharing_a_vendored_pin_are_both_released() {
+    let w = World::new();
+    let work = vendored_products(&w);
+    // Both released once, before the upstream's new release.
+    for p in ["a", "b"] {
+        git(&work, &["tag", &format!("{p}-v0.0.1")]);
+    }
+    git(&work, &["push", "-q", "--tags"]);
 
     w.ok(&w.path(""), &["--yes", "train", "run"]);
     assert_eq!(fs::read_to_string(work.join("vendor/lib/TAG")).unwrap(), "v0.1.0\n");
     let tags = git(&work, &["ls-remote", "--tags", "origin"]);
     assert!(tags.contains("refs/tags/a-v0.1.0") && tags.contains("refs/tags/b-v0.1.0"), "{tags}");
+}
+
+/// Writes release notes into the product's open 0.1.1 entry, commits, pushes.
+fn write_notes(work: &Path, p: &str) {
+    let f = work.join("products").join(p).join("CHANGELOG.md");
+    let text = fs::read_to_string(&f).unwrap();
+    let text = text.replacen("## [0.1.1] - WIP\n", "## [0.1.1] - WIP\n\n- **Fix** what lib fixed\n", 1);
+    fs::write(&f, text).unwrap();
+    git(work, &["commit", "-q", "-am", &format!("{p}: notes")]);
+    git(work, &["push", "-q"]);
+}
+
+/// Both products already released: the second one's pin was changed by the
+/// first one's re-pin, and it is released all the same. A version opened only
+/// for a re-pin has no notes: the train stops for them, and goes on after.
+#[test]
+fn released_products_sharing_a_vendored_pin_are_both_released() {
+    let w = World::new();
+    let work = vendored_products(&w);
+    for p in ["a", "b"] {
+        git(&work, &["tag", &format!("{p}-v0.1.0")]);
+    }
+    git(&work, &["push", "-q", "--tags"]);
+    let base = w.path("");
+
+    let dry = w.ok(&base, &["--dry-run", "train", "run"]);
+    assert!(dry.contains("a: warning: the next version has no release notes yet"), "{dry}");
+
+    let err = w.fails(&base, &["--yes", "train", "run"]);
+    assert!(err.contains("a: 0.1.1 has no release notes") && err.contains("--from a"), "{err}");
+    assert_eq!(fs::read_to_string(work.join("vendor/lib/TAG")).unwrap(), "v0.1.0\n");
+    write_notes(&work, "a");
+
+    let err = w.fails(&base, &["--yes", "train", "run", "--from", "a"]);
+    assert!(err.contains("b: 0.1.1 has no release notes"), "{err}");
+    write_notes(&work, "b");
+
+    w.ok(&base, &["--yes", "train", "run", "--from", "b"]);
+    let tags = git(&work, &["ls-remote", "--tags", "origin"]);
+    assert!(tags.contains("refs/tags/a-v0.1.1") && tags.contains("refs/tags/b-v0.1.1"), "{tags}");
+    let again = w.ok(&base, &["--yes", "train", "run"]);
+    assert!(again.contains("a: nothing to do") && again.contains("b: nothing to do"), "{again}");
 }
 
 /// `two_projects` with local steps that log to `../log` (outside both

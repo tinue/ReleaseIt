@@ -346,7 +346,13 @@ left alone; a cycle is an error naming its members.
 - **`release train run [--from M] [--only M…] [--skip M…] [--pin-only M…]`**: per member,
   asking first: when a pin's upstream has a newer release, `release --next` (if
   the member's version is released), `release pin`, then `release --rc` and
-  `release --release`; a member with nothing new is skipped. At the end it
+  `release --release`; a member with nothing new is skipped. A released member
+  is also re-released when what its pins write changed since its release: two
+  products pinning one vendored library are both released after the first one
+  re-pins it. A version opened only for a re-pin has no release notes, and what
+  the re-pin fixes is for a person to say: the plan warns, and the train stops
+  before `release --rc` until the CHANGELOG entry is written and pushed (under
+  `-y` it ends there; `--from M` continues). At the end it
   offers `--next` for the members it released (under `-y` it only lists the
   commands: a new version is not a question `-y` answers).
   `--only`, `--skip` and `--pin-only` take member or group names.

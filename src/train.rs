@@ -23,7 +23,11 @@
 //! since its last release and its pins. `run` goes member by member, asking
 //! before each: re-pin to the upstreams' newest releases (a released member
 //! first starts its next version with `release --next`), then `release --rc`
-//! and `release --release`. Everything it decides comes from the repositories,
+//! and `release --release`. A released member whose pin files changed since
+//! its release (another member re-pinned a library they share) is released
+//! too. A version without release notes (one opened for a re-pin) stops the
+//! train before `--rc`: what a re-pin fixes is for a person to write.
+//! Everything it decides comes from the repositories,
 //! so after a failure `run` again continues where it stopped. Before it starts,
 //! every member it may release or re-pin must be clean and pushed.
 //!
@@ -138,30 +142,60 @@ impl Member {
     fn commits_since(&self, tag: Option<&str>) -> Result<usize> {
         let root = sh::path_str(&self.root)?;
         let range = tag.map_or("HEAD".to_string(), |t| format!("{t}..HEAD"));
-        // The tag may only be on origin.
         if let Some(t) = tag {
-            let _ = sh::try_capture(
-                "git",
-                &[
-                    "-C",
-                    root,
-                    "fetch",
-                    "-q",
-                    "origin",
-                    &format!("refs/tags/{t}:refs/tags/{t}"),
-                ],
-            );
+            self.fetch_tag(t)?;
         }
         // The member's directory and what its pins write (a library vendored
         // beside several products: a re-pin there is work for each of them).
         let mut args: Vec<String> = ["-C", root, "log", "--format=%s", &range, "--", "."].map(String::from).to_vec();
-        args.extend(self.pins.iter().flat_map(|p| p.files.iter().map(|f| f.display().to_string())));
+        args.extend(self.pin_files());
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let subjects = sh::capture("git", &args)?;
         Ok(subjects
             .lines()
             .filter(|s| !s.is_empty() && !is_bookkeeping(s))
             .count())
+    }
+
+    /// The tag may only be on origin.
+    fn fetch_tag(&self, tag: &str) -> Result<()> {
+        let _ = sh::try_capture(
+            "git",
+            &["-C", sh::path_str(&self.root)?, "fetch", "-q", "origin", &format!("refs/tags/{tag}:refs/tags/{tag}")],
+        );
+        Ok(())
+    }
+
+    fn pin_files(&self) -> impl Iterator<Item = String> + '_ {
+        self.pins.iter().flat_map(|p| p.files.iter().map(|f| f.display().to_string()))
+    }
+
+    /// Whether what its pins write differs from its release `tag`: outside
+    /// its directory (a library vendored beside several products), another
+    /// member's re-pin is a re-pin of this one too. Contents, not commits:
+    /// on dev branching the tag is on main's squash-merge, not on HEAD's
+    /// history.
+    fn pins_changed_since(&self, tag: &str) -> Result<bool> {
+        if self.pins.is_empty() {
+            return Ok(false);
+        }
+        self.fetch_tag(tag)?;
+        let mut args: Vec<String> =
+            ["-C", sh::path_str(&self.root)?, "diff", "--name-only", tag, "HEAD", "--"].map(String::from).to_vec();
+        args.extend(self.pin_files());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        Ok(!sh::capture("git", &args)?.is_empty())
+    }
+
+    /// The release notes of its current version: the CHANGELOG section, as
+    /// GitHub gets it. Empty if there is none or it is empty.
+    fn notes(&self) -> Result<String> {
+        let (Some(cfg), Some(v)) = (&self.cfg, self.version()?) else {
+            return Ok(String::new());
+        };
+        let path = self.root.join(&cfg.changelog.file);
+        let text = std::fs::read_to_string(&path).with_context(|| format!("{} not found", path.display()))?;
+        crate::changelog::for_audience(&crate::changelog::notes(&text, &v), crate::changelog::Audience::GitHub)
     }
 }
 
@@ -415,6 +449,32 @@ fn pin_member(m: &Member, repins: &[(&PinCfg, String)], ui: &Ui) -> Result<()> {
     Ok(())
 }
 
+/// Stop for release notes the member's version lacks: under `--yes` the
+/// train ends here; otherwise it waits for them to be written and pushed.
+fn wait_for_notes(m: &Member, ui: &Ui) -> Result<()> {
+    let v = m.version()?.unwrap_or_default();
+    let file = m.cfg.as_ref().map(|c| m.root.join(&c.changelog.file)).unwrap_or_default();
+    let resume = format!("`release train run --from {}` continues there", m.name);
+    loop {
+        if !m.notes()?.is_empty() {
+            return Ok(());
+        }
+        let ask = format!(
+            "{}: {v} has no release notes. Say what its re-pins fix in the '## [{v}]' entry of {}, commit and push.",
+            m.name,
+            file.display()
+        );
+        if ui.yes {
+            bail!("{ask}
+Then {resume}.");
+        }
+        println!("{ask}");
+        if !ui.confirm("Written and pushed?")? {
+            bail!("stopped for {}'s release notes; {resume}", m.name);
+        }
+    }
+}
+
 /// The members to work on, in train order: from `from` on, `only` (if
 /// given) and not `skip`, as member names (groups expanded).
 fn select(
@@ -589,7 +649,13 @@ pub fn run(
         // version `--next` opened (a -pre of it does not count as work).
         let has_work =
             m.cfg.is_some() && !is_released && m.commits_since(m.last_final(&tags).as_deref())? > 0;
-        if repins.is_empty() && !has_work {
+        // Released, but what its pins write changed since: another member
+        // re-pinned a library they share (vendored beside both products).
+        let repinned_by_another = match (&version, is_released) {
+            (Some(v), true) => m.pins_changed_since(&m.tag(v))?,
+            _ => false,
+        };
+        if repins.is_empty() && !has_work && !repinned_by_another {
             let why = if is_released {
                 " (released, its pins current)"
             } else if m.cfg.is_some() {
@@ -605,10 +671,23 @@ pub fn run(
             plan.push("start its next version (release --next)".to_string());
         }
         plan.extend(repins.iter().map(|(p, t)| format!("pin {} to {t}", p.name)));
+        if repinned_by_another && repins.is_empty() {
+            plan.push("(its pins changed since its release)".to_string());
+        }
         if m.cfg.is_some() {
             plan.push("release --rc, then release --release".to_string());
         }
         println!("{}: {}", m.name, plan.join("; "));
+        // A new version opened for a re-pin has no release notes: what the
+        // re-pin fixes is for a person to write, not the train.
+        let notes_missing = m.cfg.is_some() && (is_released || m.notes()?.is_empty());
+        if notes_missing {
+            println!(
+                "{}: warning: {} has no release notes yet; the train stops for them before `release --rc`",
+                m.name,
+                if is_released { "the next version".to_string() } else { version.clone().unwrap_or_default() }
+            );
+        }
         if m.cfg.is_none() {
             // Without a release of its own (a website) the member's publishing
             // is its own procedure: the train names the re-pins, never runs them.
@@ -643,6 +722,9 @@ pub fn run(
         }
         for (p, t) in &repins {
             release(m, &["pin", &p.name, t], ui)?;
+        }
+        if notes_missing {
+            wait_for_notes(m, ui)?;
         }
         if m.cfg.is_some() {
             release(m, &["--rc"], ui)?;
