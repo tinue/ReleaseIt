@@ -273,14 +273,16 @@ impl Default for ReleaseCfg {
 }
 
 /// Installing the published build on the Mac that ran the release, from the
-/// very assets a download would give: the .app of every .dmg asset, and the
-/// binaries listed here.
+/// very assets a download would give: the .app of every .dmg asset, every
+/// .vsix asset into VS Code, and the binaries listed here.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct InstallCfg {
     /// Install the .app of each .dmg asset into `apps_dir`.
     pub apps: bool,
     pub apps_dir: PathBuf,
+    /// Install each .vsix asset into VS Code (`code --install-extension`).
+    pub extensions: bool,
     /// Command-line binaries to install into `bin_dir`.
     pub binaries: Vec<BinaryInstall>,
     /// A leading "~/" is the home directory.
@@ -289,7 +291,13 @@ pub struct InstallCfg {
 
 impl Default for InstallCfg {
     fn default() -> Self {
-        Self { apps: true, apps_dir: "/Applications".into(), binaries: vec![], bin_dir: "~/.local/bin".into() }
+        Self {
+            apps: true,
+            apps_dir: "/Applications".into(),
+            extensions: true,
+            binaries: vec![],
+            bin_dir: "~/.local/bin".into(),
+        }
     }
 }
 
@@ -664,7 +672,7 @@ mod branch_tests {
         assert!(!c.is_trunk_release_branch("feature"));
         let d = Config::parse("name: P\nversion: { preset: cargo }\n").unwrap();
         let i = &d.release.install;
-        assert!(i.apps && i.binaries.is_empty() && i.bin_dir == Path::new("~/.local/bin"));
+        assert!(i.apps && i.extensions && i.binaries.is_empty() && i.bin_dir == Path::new("~/.local/bin"));
         assert_eq!((d.tag_prefix.as_str(), d.branching, d.release.latest), ("", Branching::Dev, true));
     }
 }

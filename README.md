@@ -138,6 +138,7 @@ release:
   install:                       # installs the build on this Mac after release and --rc, see below
     apps: true                   # the .app of every .dmg asset
     apps_dir: /Applications
+    extensions: true             # every .vsix asset into VS Code
     binaries:                    # command-line tools, from an archive asset (or the asset itself)
       - { asset: "myapp-macos-*.tar.gz", path: myapp-macos/bin/myapp }
     bin_dir: ~/.local/bin
@@ -177,13 +178,15 @@ files this run built, or, when CI published the release itself
 give; it must pass `codesign --verify` and Gatekeeper (`spctl`), a running copy
 is quit first and started again afterwards (the app must be gone within 10
 s; macOS's answer to the quit request is not taken into account, since Qt apps
-answer "user canceled" and quit right after). Each `binaries` entry names one
-asset (`*` matches any run of characters) and, for a `.tar.gz`, `.tgz`,
+answer "user canceled" and quit right after). Every `.vsix` asset goes into
+VS Code (`code --install-extension … --force`, so a re-cut pre-release of the
+same version replaces it; the `code` command must be on the PATH). Each
+`binaries` entry names one asset (`*` matches any run of characters) and, for a `.tar.gz`, `.tgz`,
 `.tar` or `.zip`, the binary's `path` inside it; it is installed into `bin_dir`
 under its own name. `--release` builds nothing and installs nothing, nor do
 `--build-only` and `--dry-run` (which lists the installs in the build plan).
-`apps: false` turns the DMG install off. An app or binary that cannot be
-installed is a warning (`Warning: <asset> was not installed on this Mac: …`,
+`apps: false` turns the DMG install off, `extensions: false` the VS Code one.
+An app, extension or binary that cannot be installed is a warning (`Warning: <asset> was not installed on this Mac: …`,
 then how many were not), not an error: the release is published, the other
 assets are still installed, `post_release` runs, and `release` ends
 successfully.
