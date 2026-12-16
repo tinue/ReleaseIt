@@ -26,6 +26,8 @@ pub fn run(ctx: &Ctx, rc: bool) -> Result<()> {
     // Checked before the --rc date stamp (which commits + pushes) so an empty
     // or missing section aborts before anything is mutated or pushed.
     require_notes(ctx)?;
+    // A release candidate is what gets released: never against a pre-release.
+    crate::pins::guard(&ctx.root, &ctx.cfg.pins, rc)?;
     if rc {
         stamp_changelog_date(ctx)?;
     }

@@ -33,7 +33,15 @@ impl FakeGh {
 
     /// Run `cmd` with this `gh` first on PATH; echo its output for failing tests.
     pub fn run(&self, cmd: &mut Command) -> Output {
-        let out = cmd.env("PATH", &self.path).env("GH_STATE", &self.state).output().unwrap();
+        // The project list next to the test's checkouts (only there if the
+        // test makes one), never the real one.
+        let list = self.state.parent().unwrap().join("1-ProjectList/repositories.yaml");
+        let out = cmd
+            .env("PATH", &self.path)
+            .env("GH_STATE", &self.state)
+            .env("RELEASEIT_PROJECT_LIST", list)
+            .output()
+            .unwrap();
         eprintln!(
             "--- {:?}\n{}{}",
             cmd.get_args().collect::<Vec<_>>(),
@@ -43,6 +51,7 @@ impl FakeGh {
         out
     }
 
+    #[allow(dead_code)] // not every test file reads the log
     pub fn log(&self) -> String {
         fs::read_to_string(self.state.join("log")).unwrap_or_default()
     }

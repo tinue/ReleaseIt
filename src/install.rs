@@ -2,7 +2,8 @@
 //! Mac, from the assets of this build — the local files this run built, or,
 //! when CI published the release itself, downloaded from the GitHub release. The .app of every
 //! .dmg asset goes into `apps_dir` (exactly the app a later download of the
-//! DMG would give), each configured binary into `bin_dir`.
+//! DMG would give), every .vsix asset into VS Code, each configured binary
+//! into `bin_dir`.
 
 use crate::config::{BinaryInstall, glob_match};
 use crate::ctx::Ctx;
@@ -17,8 +18,11 @@ pub fn describe(ctx: &Ctx) -> Vec<String> {
         return vec![];
     }
     let mut out = Vec::new();
-    if i.apps && produces_dmg(ctx) {
+    if i.apps && produces(ctx, is_dmg) {
         out.push(format!("install the DMG's .app into {}", i.apps_dir.display()));
+    }
+    if i.extensions && produces(ctx, is_vsix) {
+        out.push("install the .vsix into VS Code".to_owned());
     }
     for b in &i.binaries {
         let name = binary_name(b);
@@ -27,14 +31,14 @@ pub fn describe(ctx: &Ctx) -> Vec<String> {
     out
 }
 
-/// Whether the build is known to produce a .dmg (used for the plan only; the
-/// install itself looks at the actual assets).
-fn produces_dmg(ctx: &Ctx) -> bool {
+/// Whether the build is known to produce an asset of this kind (used for the
+/// plan only; the install itself looks at the actual assets).
+fn produces(ctx: &Ctx, kind: fn(&str) -> bool) -> bool {
     use crate::config::BuildStep;
     ctx.cfg.build.iter().any(|s| match s {
-        BuildStep::XcodeDmg(_) => true,
-        BuildStep::GithubDispatch { artifacts, .. } => artifacts.iter().any(|a| is_dmg(&a.name)),
-        BuildStep::Commands { assets, .. } => assets.iter().any(|a| is_dmg(a)),
+        BuildStep::XcodeDmg(_) => kind("x.dmg"),
+        BuildStep::GithubDispatch { artifacts, .. } => artifacts.iter().any(|a| kind(&a.name)),
+        BuildStep::Commands { assets, .. } => assets.iter().any(|a| kind(a)),
         BuildStep::GithubTagPush { .. } => false,
     })
 }
@@ -82,6 +86,11 @@ pub fn run(ctx: &Ctx, local: &[PathBuf], published: &[String], work: &Path) -> R
             warn(name, (|| install_app(&fetch(name)?, &expand_home(&i.apps_dir)?, work))());
         }
     }
+    if i.extensions {
+        for name in names.iter().filter(|n| is_vsix(n)) {
+            warn(name, (|| install_extension(&fetch(name)?))());
+        }
+    }
     for b in &i.binaries {
         let matches: Vec<&String> = names.iter().filter(|n| glob_match(&b.asset, n)).collect();
         let r = match matches.as_slice() {
@@ -95,13 +104,25 @@ pub fn run(ctx: &Ctx, local: &[PathBuf], published: &[String], work: &Path) -> R
         warn(&b.asset, r);
     }
     if failed > 0 {
-        eprintln!("Warning: {failed} of this release's apps and binaries are not installed on this Mac (see above).");
+        eprintln!("Warning: {failed} of this release's assets are not installed on this Mac (see above).");
     }
     Ok(())
 }
 
 fn is_dmg(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".dmg")
+}
+
+fn is_vsix(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".vsix")
+}
+
+/// `--force`: the same version again (a re-cut pre-release) replaces the one installed.
+fn install_extension(vsix: &Path) -> Result<()> {
+    sh::run("code", &["--install-extension", sh::path_str(vsix)?, "--force"])
+        .context("`code --install-extension` failed (is VS Code's code command on the PATH?)")?;
+    println!("Installed {} into VS Code", vsix.file_name().unwrap_or_default().to_string_lossy());
+    Ok(())
 }
 
 fn binary_name(b: &BinaryInstall) -> &str {
@@ -236,6 +257,7 @@ mod tests {
         let raw = BinaryInstall { asset: "tool".into(), path: None };
         assert_eq!(binary_name(&raw), "tool");
         assert!(is_dmg("A-1.0.DMG") && !is_dmg("A.AppImage"));
+        assert!(is_vsix("calcu-debug-0.9.3.vsix") && !is_vsix("x.vsix.zip"));
         assert_eq!(expand_home(Path::new("/opt/bin")).unwrap(), Path::new("/opt/bin"));
         assert!(expand_home(Path::new("~/.local/bin")).unwrap().ends_with(".local/bin"));
     }

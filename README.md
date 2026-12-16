@@ -41,6 +41,11 @@ release --build-only    checks + local build steps only (no git, GitHub or notar
 release --attach RUN    finish the pre-release with CI run RUN, started earlier
 release ios             iOS TestFlight upload            (projects with an appstore: section)
 release ios --release   App Store Connect version setup
+release pins            the releases this project pins, against their upstreams
+release pin NAME [TAG]  re-pin NAME (default: its upstream's newest release); commit, push
+release train status    several projects, in the order of their pins (release-train.yaml)
+release train run       … re-pinned and released one after the other
+release train local     … built from their checkouts (--check, --strict)
 ```
 
 Global options: `--dry-run` prints every state-changing action instead of
@@ -74,6 +79,9 @@ started there.
 3. **`release --release`**, once the release candidate is good. Requires the
    CHANGELOG entry to be dated and the pre-release to exist (with assets, if
    the project has build steps).
+   The branch's files must be the ones the `-pre` tag was built from: a commit
+   after the last pre-release is refused until the release candidate is re-cut,
+   so what is released is what was built.
    Squash-merges the dev branch onto main as one commit (message: "Release
    vX.Y.Z" plus the CHANGELOG section), tags `vX.Y.Z` there, and retargets the
    pre-release onto that tag **in place** (`gh release edit --tag`): same
@@ -82,7 +90,11 @@ started there.
 4. **`release --next [--version X.Y.Z]`**: from main, cut
    `dev-<next>` (default bump per config), bump the version file, run
    `after_bump`, insert a new `## [<next>] - <wip_marker>` section, commit,
-   push.
+   push. If the checkout is listed in `~/Development/1-ProjectList/repositories.yaml`
+   (`dir=` relative to `~/Development`), its `branch=` there is set to the new
+   branch, and that file alone is committed and pushed (`RELEASEIT_PROJECT_LIST`
+   names another file). A file with changes of its own is updated but not
+   committed; any failure is only a warning.
 
 Why a separate `-pre` tag: pre-releases are re-cut many times per version, but
 the real tag must be created exactly once, on the release commit on main.
@@ -130,6 +142,7 @@ release:
   install:                       # installs the build on this Mac after release and --rc, see below
     apps: true                   # the .app of every .dmg asset
     apps_dir: /Applications
+    extensions: true             # every .vsix asset into VS Code
     binaries:                    # command-line tools, from an archive asset (or the asset itself)
       - { asset: "myapp-macos-*.tar.gz", path: myapp-macos/bin/myapp }
     bin_dir: ~/.local/bin
@@ -169,13 +182,15 @@ files this run built, or, when CI published the release itself
 give; it must pass `codesign --verify` and Gatekeeper (`spctl`), a running copy
 is quit first and started again afterwards (the app must be gone within 10
 s; macOS's answer to the quit request is not taken into account, since Qt apps
-answer "user canceled" and quit right after). Each `binaries` entry names one
-asset (`*` matches any run of characters) and, for a `.tar.gz`, `.tgz`,
+answer "user canceled" and quit right after). Every `.vsix` asset goes into
+VS Code (`code --install-extension … --force`, so a re-cut pre-release of the
+same version replaces it; the `code` command must be on the PATH). Each
+`binaries` entry names one asset (`*` matches any run of characters) and, for a `.tar.gz`, `.tgz`,
 `.tar` or `.zip`, the binary's `path` inside it; it is installed into `bin_dir`
 under its own name. `--release` builds nothing and installs nothing, nor do
 `--build-only` and `--dry-run` (which lists the installs in the build plan).
-`apps: false` turns the DMG install off. An app or binary that cannot be
-installed is a warning (`Warning: <asset> was not installed on this Mac: …`,
+`apps: false` turns the DMG install off, `extensions: false` the VS Code one.
+An app, extension or binary that cannot be installed is a warning (`Warning: <asset> was not installed on this Mac: …`,
 then how many were not), not an error: the release is published, the other
 assets are still installed, `post_release` runs, and `release` ends
 successfully.
@@ -282,6 +297,105 @@ With `branching: trunk`:
   release tag (`git switch -c calc-u-59/2.4.x calc-u-59-v2.4.0`).
 
 `branching: dev` (the default) is the cycle described above, unchanged.
+
+## Pins and the release train
+
+A project built against another project's release says so in `pins:`, one
+entry per upstream:
+
+```yaml
+pins:
+  - name: cuasm
+    repo: tinue/Calc-U-Asm            # the upstream's GitHub releases
+    tag_prefix: ""                    # the upstream's tag_prefix
+    remote: https://github.com/tinue/Calc-U-Asm.git   # its tags (this is the default)
+    read: { file: install.sh, regex: '^CUASM_RELEASE=(\S+)' }   # group 1: the pinned tag
+    update: tools/pin-cuasm.sh {tag} {commit}
+    files: [install.sh]
+```
+
+- **`release pins`** lists each pin with the upstream's newest release and
+  pre-release, flagged `PRE` (pinned to a `-pre`), `GONE` (no such tag on the
+  remote) or `STALE` (a newer release exists).
+- **`release pin NAME [TAG]`** runs `update` with `{tag}` and `{commit}` (the
+  tag's commit on `remote`, 40 or 64 hex digits for a SHA-256 repository).
+  The command writes the pin and verifies what it pinned (digests, lock
+  files), exiting non-zero on a mismatch. The change must stay within `files`
+  and `read` must then name the tag; it is committed as "Pin NAME to TAG" and
+  pushed. The working tree must be clean.
+- **Guards:** `--rc` and `--release` refuse while a pin names a `-pre` tag (it
+  moves while re-cut and is deleted at promotion) or a tag the remote does not
+  have; a plain `release` warns.
+
+Projects that pin each other are released in order by **`release train`**,
+from a `release-train.yaml` (`-f FILE` for another):
+
+```yaml
+groups:                             # names for sets of members, for --only, --skip, --pin-only
+  emulators: [calc-u-1600]
+members:
+  - { name: cuasm, path: ../Calc-U-Asm }
+  - { name: sde, path: ../../sharp/common/Sharp-Data-Exchange }
+  - { name: calc-u-1600, path: products/calc-u-1600 }   # a product directory
+  - name: site                      # no release of its own
+    path: ../Calc-U-Site
+    release: false
+    pins: [ … ]                     # as in release.yaml
+```
+
+A pin's upstream is the member whose origin is `repo` (or `remote`) and whose
+`tag_prefix` matches; it goes first. Pins to projects outside the train are
+left alone; a cycle is an error naming its members.
+
+- **`release train status`**: per member, in order, its version, whether it is
+  released, its commits since the last release (not counting ReleaseIt's own
+  bump and date commits) and its pins.
+- **`release train run [--from M] [--only M…] [--skip M…] [--pin-only M…]`**: per member,
+  asking first: when a pin's upstream has a newer release, `release --next` (if
+  the member's version is released), `release pin`, then `release --rc` and
+  `release --release`; a member with nothing new is skipped. A released member
+  is also re-released when what its pins write changed since its release: two
+  products pinning one vendored library are both released after the first one
+  re-pins it. A version opened only for a re-pin has no release notes, and what
+  the re-pin fixes is for a person to say: the plan warns, and the train stops
+  before `release --rc` until the CHANGELOG entry is written and pushed (under
+  `-y` it ends there; `--from M` continues). At the end it
+  offers `--next` for the members it released (under `-y` it only lists the
+  commands: a new version is not a question `-y` answers).
+  `--only`, `--skip` and `--pin-only` take member or group names.
+  `--pin-only M…` re-pins those members to what the train released (commit,
+  push) and releases none of them: their releases follow by hand. A `release: false` member is
+  never changed: `run` prints its pins' update commands, to be run within its
+  own publishing procedure (a website that publishes on push). Every decision is read from the
+  repositories, so after a failure fix it and run again. `--dry-run` shows the
+  plan. Before anything else, every member it may release or re-pin must be
+  clean and pushed (as `local --strict` checks); otherwise it lists every
+  problem and starts nothing.
+- **`release train local [--check | --strict] [--from M] [--only M…] [--skip M…]`**:
+  builds the members from their checkouts, in train order, to try a change in
+  an upstream with its downstreams before any release. Per member: each pin's
+  `local` command, with `{path}` the upstream member's absolute path (pins to
+  projects outside the train have none), then the member's `local_build`
+  commands, all from its root. No git, no GitHub, no prompts; the first failing
+  command stops it, and the summary lists each member's HEAD and whether it is
+  dirty. A member with `--only` uses its upstreams' checkouts as they are,
+  without building them. By default the checkouts are built as they are;
+  `--check` first requires every selected member to have no uncommitted
+  changes, `--strict` also that its branch is pushed and not behind its
+  upstream (fetched). A strict local build used the commits a following
+  `release train run` releases.
+
+  ```yaml
+  pins:
+    - name: cuasm
+      # … as above
+      local: tools/pin-cuasm.sh --local {path}   # point at the checkout
+  local_build: [tools/build-local.sh]            # then build against it
+  ```
+
+  The commands write only git-ignored files (a `target/` directory, a local
+  build directory): a pin's files stay as they are, so a local build never
+  reaches a commit or a release.
 
 ## iOS / App Store
 

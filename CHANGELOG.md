@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.1] - 2026-12-16
+
+- **Pins**: `pins:` in `release.yaml` names the releases of other projects a project is built against. `release pins` shows them against their upstreams' releases (`PRE`, `GONE`, `STALE`); `release pin NAME [TAG]` re-pins one with the pin's own verifying `update` command (given the tag and its commit, 40 or 64 hex digits), commits only the pin's files and pushes.
+- **No release against a pre-release**: `release --rc` and `release --release` refuse while a pin names a `-pre` tag or a tag that is gone; a plain `release` warns.
+- **What is released is what was built**: `release --release` refuses a dev branch whose files differ from the `-pre` tag's, until the release candidate is re-cut.
+- **`release train status|run`**: the projects of a `release-train.yaml`, in the order of their pins: re-pinned, release candidate and release, one after the other, resumable.
+- **Train groups and `--pin-only`**: `groups:` in `release-train.yaml` names sets of members for `--only`, `--skip` and `--pin-only`; `--pin-only` re-pins members to what the train released and releases none of them.
+- **`release train local`**: builds the train's members from their checkouts, upstreams first, with no git or GitHub: each pin's new `local` command gets the upstream's path, then the member's new `local_build` commands run. `--check` first requires every member to be clean, `--strict` also pushed.
+- **VS Code extensions are installed too**: after `release` and `--rc`, every `.vsix` asset goes into VS Code (`code --install-extension --force`), like the DMG's app and the binaries; a failure is a warning. `release.install.extensions: false` turns it off.
+- **`--next` updates the project list**: after cutting the new dev branch, `release --next` sets the repository's `branch=` in `~/Development/1-ProjectList/repositories.yaml`, commits that file alone and pushes; a failure is a warning, and a file with changes of its own is updated but not committed.
+- **The train checks before it starts**: `release train run` refuses to start while a member it may release or re-pin has uncommitted changes, unpushed commits or is behind its upstream, and lists them all.
+
 ## [0.4.0] - 2026-12-05
 
 - **One colon after an App Store category**: a CHANGELOG line written `- **Keys:** …` (the colon inside the bold) or `- **Keys**: …` becomes `• KEYS: …` in `whatsnew.txt`, not `• KEYS:: …`.

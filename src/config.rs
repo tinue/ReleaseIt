@@ -44,6 +44,54 @@ pub struct Config {
     pub appstore: Option<AppStoreCfg>,
     /// Developer ID certificates CI signs with; read by `renew-certs`.
     pub certs: Option<CertsCfg>,
+    /// Releases of other projects this one is built against; see `pins.rs`.
+    #[serde(default)]
+    pub pins: Vec<PinCfg>,
+    /// Shell commands `release train local` runs in the project root after
+    /// its pins' `local` commands: the project built against its upstreams'
+    /// checkouts. They write only git-ignored files.
+    #[serde(default)]
+    pub local_build: Vec<String>,
+}
+
+/// One release of another project this one pins (a git tag in a dependency
+/// line, a release tag and digests in an install script, a vendored library).
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct PinCfg {
+    /// The name `release pin <name>` takes.
+    pub name: String,
+    /// The upstream's GitHub repository, `owner/repo`: its releases.
+    pub repo: String,
+    /// The upstream's tag prefix (its `tag_prefix`), for a repository with
+    /// several products.
+    #[serde(default)]
+    pub tag_prefix: String,
+    /// The upstream's git URL for its tags' commits (default
+    /// `https://github.com/<repo>.git`).
+    pub remote: Option<String>,
+    /// Where the pinned tag is written.
+    pub read: PinRead,
+    /// Shell command that re-pins to `{tag}` (commit `{commit}`, in the
+    /// upstream's own object format) and verifies the result, run from the
+    /// project root. Exits non-zero on any mismatch.
+    pub update: String,
+    /// The files and directories `update` may change; committed as
+    /// "Pin <name> to <tag>".
+    pub files: Vec<PathBuf>,
+    /// Shell command `release train local` runs from the project root to
+    /// point the project at the upstream's checkout, `{path}` (its absolute
+    /// path), instead of the pinned release. It writes only git-ignored
+    /// files: the pin itself is never changed.
+    pub local: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct PinRead {
+    pub file: PathBuf,
+    /// Capture group 1 is the pinned tag.
+    pub regex: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,14 +273,16 @@ impl Default for ReleaseCfg {
 }
 
 /// Installing the published build on the Mac that ran the release, from the
-/// very assets a download would give: the .app of every .dmg asset, and the
-/// binaries listed here.
+/// very assets a download would give: the .app of every .dmg asset, every
+/// .vsix asset into VS Code, and the binaries listed here.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct InstallCfg {
     /// Install the .app of each .dmg asset into `apps_dir`.
     pub apps: bool,
     pub apps_dir: PathBuf,
+    /// Install each .vsix asset into VS Code (`code --install-extension`).
+    pub extensions: bool,
     /// Command-line binaries to install into `bin_dir`.
     pub binaries: Vec<BinaryInstall>,
     /// A leading "~/" is the home directory.
@@ -241,7 +291,13 @@ pub struct InstallCfg {
 
 impl Default for InstallCfg {
     fn default() -> Self {
-        Self { apps: true, apps_dir: "/Applications".into(), binaries: vec![], bin_dir: "~/.local/bin".into() }
+        Self {
+            apps: true,
+            apps_dir: "/Applications".into(),
+            extensions: true,
+            binaries: vec![],
+            bin_dir: "~/.local/bin".into(),
+        }
     }
 }
 
@@ -428,6 +484,25 @@ fn default_locale() -> String {
     "en-US".into()
 }
 
+impl PinCfg {
+    pub fn validate(&self) -> Result<()> {
+        let re = regex::Regex::new(&self.read.regex)
+            .with_context(|| format!("pins: {}: read.regex is not a regular expression", self.name))?;
+        if re.captures_len() < 2 {
+            anyhow::bail!("pins: {}: read.regex needs a capture group for the tag", self.name);
+        }
+        if self.files.is_empty() {
+            anyhow::bail!("pins: {}: files lists nothing for the re-pin to commit", self.name);
+        }
+        Ok(())
+    }
+
+    /// The upstream's git URL.
+    pub fn remote(&self) -> String {
+        self.remote.clone().unwrap_or_else(|| format!("https://github.com/{}.git", self.repo))
+    }
+}
+
 impl Config {
     pub fn load(root: &Path) -> Result<Config> {
         let path = root.join(FILE_NAME);
@@ -449,6 +524,9 @@ impl Config {
         if matches!(self.version.preset, Preset::Xcode | Preset::Regex) && self.version.file.is_none()
         {
             anyhow::bail!("version.file is required for this preset");
+        }
+        for p in &self.pins {
+            p.validate()?;
         }
         if self.changelog.compare_links.is_some()
             && self.changelog.insert_next != InsertNext::AfterUnreleased
@@ -594,7 +672,7 @@ mod branch_tests {
         assert!(!c.is_trunk_release_branch("feature"));
         let d = Config::parse("name: P\nversion: { preset: cargo }\n").unwrap();
         let i = &d.release.install;
-        assert!(i.apps && i.binaries.is_empty() && i.bin_dir == Path::new("~/.local/bin"));
+        assert!(i.apps && i.extensions && i.binaries.is_empty() && i.bin_dir == Path::new("~/.local/bin"));
         assert_eq!((d.tag_prefix.as_str(), d.branching, d.release.latest), ("", Branching::Dev, true));
     }
 }
