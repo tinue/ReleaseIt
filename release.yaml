@@ -13,3 +13,8 @@ next:
 checks:
   - cargo clippy --all-targets -- -D warnings
   - cargo test
+
+# The `release` on PATH is the one just released: ReleaseIt publishes no
+# binaries, so nothing else would replace ~/Applications/release.
+release:
+  post_release: ["./install.sh"]
