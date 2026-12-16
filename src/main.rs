@@ -15,6 +15,7 @@ use std::path::PathBuf;
 ///   release pins         the releases this project pins, against their upstreams
 ///   release pin NAME     re-pin NAME to its upstream's newest release (or TAG)
 ///   release train        several projects in the order of their pins (release-train.yaml)
+///   release train run --pre  … pre-released only, each pinned to its upstreams' pre-releases
 ///   release train local  … built from their checkouts (--check: clean, --strict: and pushed)
 #[derive(Parser)]
 #[command(name = "release", disable_version_flag = true, verbatim_doc_comment)]
@@ -91,6 +92,10 @@ enum TrainAction {
     Status,
     /// Re-pin, release candidate and release, member by member, asking before each.
     Run {
+        /// Pre-releases only: a plain `release` per member, each pinned to its
+        /// upstreams' `-pre` tags; no release candidate, no release.
+        #[arg(long)]
+        pre: bool,
         /// Start at this member (the ones before are taken as done).
         #[arg(long, value_name = "MEMBER")]
         from: Option<String>,
@@ -142,8 +147,8 @@ fn real_main() -> Result<()> {
         let ui = ui::Ui { dry_run: cli.dry_run, yes: cli.yes };
         return match action {
             TrainAction::Status => train::status(&file),
-            TrainAction::Run { from, only, skip, pin_only } => {
-                train::run(&file, &ui, from.as_deref(), only, skip, pin_only)
+            TrainAction::Run { pre, from, only, skip, pin_only } => {
+                train::run(&file, &ui, *pre, from.as_deref(), only, skip, pin_only)
             }
             TrainAction::Local { check, strict, from, only, skip } => {
                 use releaseit::git::Strictness;

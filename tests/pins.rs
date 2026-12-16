@@ -653,3 +653,120 @@ fn local_check_and_strict_and_the_trains_pre_flight() {
     let err = w.fails(&base, &["train", "local", "--strict"]);
     assert!(err.contains("down: 'dev-0.1.0' is 1 commit(s) behind 'origin/dev-0.1.0'"), "{err}");
 }
+
+/// `two_projects` whose pin also records the commit (`read.commit`), with a
+/// train file listing both.
+fn pre_train(w: &World) -> (PathBuf, PathBuf) {
+    let (up, down) = two_projects(w);
+    let yaml = fs::read_to_string(down.join("release.yaml")).unwrap().replace(
+        "regex: '^up=(\\S+)' }",
+        "regex: '^up=(\\S+)', commit: '(?m)^commit=(\\S+)' }",
+    );
+    fs::write(down.join("release.yaml"), yaml).unwrap();
+    git(&down, &["commit", "-q", "-am", "pin by commit"]);
+    git(&down, &["push", "-q"]);
+    let train = "members:\n  - { name: up, path: up }\n  - { name: down, path: down }\n";
+    fs::write(w.path("release-train.yaml"), train).unwrap();
+    (up, down)
+}
+
+fn remote_commit(work: &Path, tag: &str) -> String {
+    let out = git(work, &["ls-remote", "origin", &format!("refs/tags/{tag}")]);
+    out.split('\t').next().unwrap().to_string()
+}
+
+/// `--pre`: plain pre-releases only, the downstream pinned to the upstream's
+/// `-pre` at its commit; run again, nothing is cut twice.
+#[test]
+fn a_pre_train_pins_downstreams_to_pre_tags() {
+    let w = World::new();
+    let (up, down) = pre_train(&w);
+    let base = w.path("");
+
+    let dry = w.ok(&base, &["--dry-run", "train", "run", "--pre"]);
+    assert!(dry.contains("up: release (pre-release)"), "{dry}");
+    assert!(dry.contains("down: pin up to up-v0.1.0-pre; release (pre-release)"), "{dry}");
+
+    let out = w.ok(&base, &["--yes", "train", "run", "--pre"]);
+    assert!(out.contains("Pre-released: up-v0.1.0-pre, v0.1.0-pre"), "{out}");
+    let up_tags = git(&up, &["ls-remote", "--tags", "origin"]);
+    assert!(up_tags.contains("refs/tags/up-v0.1.0-pre"), "{up_tags}");
+    assert!(!up_tags.lines().any(|l| l.ends_with("refs/tags/up-v0.1.0")), "{up_tags}");
+    let commit = remote_commit(&up, "up-v0.1.0-pre");
+    assert_eq!(
+        fs::read_to_string(down.join("deps.txt")).unwrap(),
+        format!("up=up-v0.1.0-pre\ncommit={commit}\n")
+    );
+    let down_tags = git(&down, &["ls-remote", "--tags", "origin"]);
+    assert!(down_tags.contains("refs/tags/v0.1.0-pre"), "{down_tags}");
+    assert!(!down_tags.lines().any(|l| l.ends_with("refs/tags/v0.1.0")), "{down_tags}");
+    assert_eq!(remote_commit(&down, "v0.1.0-pre"), git(&down, &["rev-parse", "HEAD"]));
+
+    let again = w.ok(&base, &["--yes", "train", "run", "--pre"]);
+    assert!(
+        again.contains("up: nothing to do (pre-released at HEAD")
+            && again.contains("down: nothing to do (pre-released at HEAD"),
+        "{again}"
+    );
+    // --rc stays refused while the pin is a pre-release.
+    assert!(w.fails(&down, &["--yes", "--rc"]).contains("pin up is the pre-release up-v0.1.0-pre"));
+}
+
+/// A re-cut `-pre` moves its tag: the pin, same tag name, is MOVED and the
+/// next pre train re-pins it at the new commit.
+#[test]
+fn a_moved_pre_tag_is_repinned() {
+    let w = World::new();
+    let (up, down) = pre_train(&w);
+    let base = w.path("");
+    w.ok(&base, &["--yes", "train", "run", "--pre"]);
+
+    fs::write(up.join("more.txt"), "more\n").unwrap();
+    git(&up, &["add", "."]);
+    git(&up, &["commit", "-q", "-m", "more"]);
+    git(&up, &["push", "-q"]);
+    w.ok(&up, &["--yes"]);
+    let commit = remote_commit(&up, "up-v0.1.0-pre");
+    assert_eq!(commit, git(&up, &["rev-parse", "HEAD"]));
+
+    let pins = w.ok(&down, &["pins"]);
+    assert!(pins.contains("PRE MOVED"), "{pins}");
+
+    let out = w.ok(&base, &["--yes", "train", "run", "--pre", "--from", "down"]);
+    assert!(out.contains("down: pin up to up-v0.1.0-pre; release (pre-release)"), "{out}");
+    assert_eq!(
+        fs::read_to_string(down.join("deps.txt")).unwrap(),
+        format!("up=up-v0.1.0-pre\ncommit={commit}\n")
+    );
+    assert_eq!(remote_commit(&down, "v0.1.0-pre"), git(&down, &["rev-parse", "HEAD"]));
+    assert!(!w.ok(&down, &["pins"]).contains("MOVED"));
+    assert!(w.ok(&down, &["pin", "up", "up-v0.1.0-pre"]).contains("already pinned to up-v0.1.0-pre"));
+}
+
+/// After a pre train, the normal train releases upstreams first and re-pins
+/// the downstream from the `-pre` to the release; started past the upstream,
+/// it refuses to put the pin back on an older release.
+#[test]
+fn a_release_train_follows_a_pre_train() {
+    let w = World::new();
+    let (up, down) = pre_train(&w);
+    let base = w.path("");
+    w.ok(&base, &["--yes", "train", "run", "--pre"]);
+
+    let err = w.fails(&base, &["--yes", "train", "run", "--from", "down"]);
+    assert!(
+        err.contains("pin up is on up-v0.1.0-pre, which has no release; release up in the train first"),
+        "{err}"
+    );
+    let head = git(&down, &["rev-parse", "HEAD"]);
+
+    w.ok(&base, &["--yes", "train", "run"]);
+    assert_ne!(git(&down, &["rev-parse", "HEAD"]), head);
+    let commit = remote_commit(&up, "up-v0.1.0");
+    assert!(git(&up, &["ls-remote", "--tags", "origin"]).lines().any(|l| l.ends_with("refs/tags/up-v0.1.0")));
+    assert_eq!(
+        fs::read_to_string(down.join("deps.txt")).unwrap(),
+        format!("up=up-v0.1.0\ncommit={commit}\n")
+    );
+    assert!(git(&down, &["ls-remote", "--tags", "origin"]).lines().any(|l| l.ends_with("refs/tags/v0.1.0")));
+}

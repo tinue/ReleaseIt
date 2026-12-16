@@ -32,6 +32,43 @@ pub fn pinned(root: &Path, pin: &PinCfg) -> Result<String> {
         .unwrap_or_default())
 }
 
+/// The commit `pin` currently names (`read.commit`), if it records one.
+pub fn pinned_commit(root: &Path, pin: &PinCfg) -> Result<Option<String>> {
+    let Some(regex) = &pin.read.commit else {
+        return Ok(None);
+    };
+    let file = pin.read.commit_file.as_ref().unwrap_or(&pin.read.file);
+    let path = root.join(file);
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("pin {}: cannot read {}", pin.name, path.display()))?;
+    let re = regex::Regex::new(regex)?;
+    Ok(re
+        .captures(&text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string()))
+}
+
+/// Whether `pin` names `tag` at `commit` (the tag's commit on the upstream's
+/// remote). A pin without `read.commit` is current when it names the tag,
+/// except a `-pre` tag: that one may have moved, and nothing says it has not.
+pub fn current_at(root: &Path, pin: &PinCfg, tag: &str, commit: &str) -> Result<bool> {
+    if pinned(root, pin)? != tag {
+        return Ok(false);
+    }
+    match pinned_commit(root, pin)? {
+        Some(c) => Ok(c.eq_ignore_ascii_case(commit)),
+        None => Ok(pin.read.commit.is_none() && !is_pre(tag)),
+    }
+}
+
+/// Whether `pin` names `tag` at the commit the tag names now.
+pub fn is_current(root: &Path, pin: &PinCfg, tag: &str) -> Result<bool> {
+    match tag_commit(pin, tag)? {
+        Some(c) => current_at(root, pin, tag, &c),
+        None => Ok(false),
+    }
+}
+
 pub fn is_pre(tag: &str) -> bool {
     tag.ends_with("-pre")
 }
@@ -125,15 +162,21 @@ pub struct Status {
     pub upstream: Upstream,
     /// The pinned tag exists on the upstream's remote.
     pub exists: bool,
+    /// The pinned `-pre` tag was re-cut since: the pin's commit is not the
+    /// tag's any more.
+    pub moved: bool,
 }
 
 impl Status {
-    /// Flags: PRE (a pre-release), GONE (no such tag), STALE (a newer final
-    /// release exists).
+    /// Flags: PRE (a pre-release), MOVED (re-cut since it was pinned), GONE
+    /// (no such tag), STALE (a newer final release exists).
     pub fn flags(&self, prefix: &str) -> Vec<&'static str> {
         let mut f = Vec::new();
         if is_pre(&self.pinned) {
             f.push("PRE");
+        }
+        if self.moved {
+            f.push("MOVED");
         }
         if !self.exists {
             f.push("GONE");
@@ -152,9 +195,15 @@ impl Status {
 
 pub fn status(root: &Path, pin: &PinCfg) -> Result<Status> {
     let pinned = pinned(root, pin)?;
+    let commit = tag_commit(pin, &pinned)?;
+    let moved = match (&commit, pinned_commit(root, pin)?) {
+        (Some(now), Some(had)) => is_pre(&pinned) && !now.eq_ignore_ascii_case(&had),
+        _ => false,
+    };
     Ok(Status {
         name: pin.name.clone(),
-        exists: tag_commit(pin, &pinned)?.is_some(),
+        exists: commit.is_some(),
+        moved,
         upstream: upstream(pin)?,
         pinned,
     })
@@ -277,7 +326,7 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
     }
     let commit = tag_commit(pin, &tag)?
         .with_context(|| format!("pin {}: {} has no tag {tag}", pin.name, pin.remote()))?;
-    if pinned(root, pin)? == tag {
+    if current_at(root, pin, &tag, &commit)? {
         println!("{}: already pinned to {tag}.", pin.name);
         return Ok(None);
     }
@@ -351,6 +400,19 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
             pin.read.file.display()
         );
     }
+    if changed.is_empty() {
+        // A -pre tag re-pinned without a way to tell its commit: it had not moved.
+        println!("{}: already pinned to {tag} ({}); nothing changed.", pin.name, &commit[..12]);
+        return Ok(None);
+    }
+    if pin.read.commit.is_some()
+        && !pinned_commit(root, pin)?.is_some_and(|c| c.eq_ignore_ascii_case(&commit))
+    {
+        bail!(
+            "pin {}: after the update, read.commit does not give {commit}; nothing is committed",
+            pin.name
+        );
+    }
     let root_s = sh::path_str(root)?;
     let mut add = vec!["-C", root_s, "add", "--"];
     let files: Vec<String> = pin.files.iter().map(|f| f.display().to_string()).collect();
@@ -413,6 +475,7 @@ mod tests {
                 pre_tag: None,
             },
             exists,
+            moved: false,
         };
         assert_eq!(
             s("v0.9.0-pre", Some("v0.9.0"), false).flags(""),
@@ -424,6 +487,8 @@ mod tests {
         );
         assert_eq!(s("v0.8.0", Some("v0.10.0"), true).flags(""), ["STALE"]);
         assert_eq!(s("v0.10.0-pre", Some("v0.9.0"), true).flags(""), ["PRE"]);
+        let moved = Status { moved: true, ..s("v0.10.0-pre", Some("v0.9.0"), true) };
+        assert_eq!(moved.flags(""), ["PRE", "MOVED"]);
         assert!(check_tag("v1.0.0; rm -rf /").is_err() && check_tag("calc-u-1600-v1.0.0").is_ok());
         assert_eq!(repo_path("products/a/", Path::new("../../vendor/x/")), "vendor/x");
         assert_eq!(repo_path("", Path::new("./Cargo.lock")), "Cargo.lock");

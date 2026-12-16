@@ -92,6 +92,11 @@ pub struct PinRead {
     pub file: PathBuf,
     /// Capture group 1 is the pinned tag.
     pub regex: String,
+    /// Capture group 1 is the pinned commit (40 or 64 hex digits): with it a
+    /// pin to a `-pre` tag, which moves when it is re-cut, is known to be
+    /// current or not. In `commit_file`, default `file`.
+    pub commit: Option<String>,
+    pub commit_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -490,6 +495,15 @@ impl PinCfg {
             .with_context(|| format!("pins: {}: read.regex is not a regular expression", self.name))?;
         if re.captures_len() < 2 {
             anyhow::bail!("pins: {}: read.regex needs a capture group for the tag", self.name);
+        }
+        if let Some(c) = &self.read.commit {
+            let re = regex::Regex::new(c)
+                .with_context(|| format!("pins: {}: read.commit is not a regular expression", self.name))?;
+            if re.captures_len() < 2 {
+                anyhow::bail!("pins: {}: read.commit needs a capture group for the commit", self.name);
+            }
+        } else if self.read.commit_file.is_some() {
+            anyhow::bail!("pins: {}: read.commit_file without read.commit", self.name);
         }
         if self.files.is_empty() {
             anyhow::bail!("pins: {}: files lists nothing for the re-pin to commit", self.name);

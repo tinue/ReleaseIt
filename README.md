@@ -45,6 +45,7 @@ release pins            the releases this project pins, against their upstreams
 release pin NAME [TAG]  re-pin NAME (default: its upstream's newest release); commit, push
 release train status    several projects, in the order of their pins (release-train.yaml)
 release train run       … re-pinned and released one after the other
+release train run --pre … pre-released only, each pinned to its upstreams' pre-releases
 release train local     … built from their checkouts (--check, --strict)
 ```
 
@@ -314,15 +315,25 @@ pins:
     files: [install.sh]
 ```
 
+`read` may also say where the pin records the commit it pinned:
+`commit: <regex>` (group 1: the commit), in `commit_file` (default: `file`),
+e.g. `commit: 'Calc-U-Asm\?tag=[^#]+#([0-9a-f]+)'` with `commit_file: Cargo.lock`.
+A `-pre` tag moves whenever its pre-release is re-cut; with the commit,
+ReleaseIt knows whether the pin still names the build the tag names now.
+
 - **`release pins`** lists each pin with the upstream's newest release and
-  pre-release, flagged `PRE` (pinned to a `-pre`), `GONE` (no such tag on the
-  remote) or `STALE` (a newer release exists).
+  pre-release, flagged `PRE` (pinned to a `-pre`), `MOVED` (that `-pre` was
+  re-cut since: the pinned commit is not its tag's any more), `GONE` (no such
+  tag on the remote) or `STALE` (a newer release exists).
 - **`release pin NAME [TAG]`** runs `update` with `{tag}` and `{commit}` (the
   tag's commit on `remote`, 40 or 64 hex digits for a SHA-256 repository).
   The command writes the pin and verifies what it pinned (digests, lock
   files), exiting non-zero on a mismatch. The change must stay within `files`
-  and `read` must then name the tag; it is committed as "Pin NAME to TAG" and
-  pushed. The working tree must be clean.
+  and `read` must then name the tag (and, with `read.commit`, the commit); it
+  is committed as "Pin NAME to TAG" and pushed. The working tree must be
+  clean. A pin already naming the tag is left alone, unless the tag is a
+  `-pre` that moved (or, without `read.commit`, might have): then `update`
+  runs again, and when it changes nothing, nothing is committed.
 - **Guards:** `--rc` and `--release` refuse while a pin names a `-pre` tag (it
   moves while re-cut and is deleted at promotion) or a tag the remote does not
   have; a plain `release` warns.
@@ -371,6 +382,23 @@ left alone; a cycle is an error naming its members.
   plan. Before anything else, every member it may release or re-pin must be
   clean and pushed (as `local --strict` checks); otherwise it lists every
   problem and starts nothing.
+  A pin on a `-pre` whose upstream has no release of that version yet stops
+  the run (`release <upstream> in the train first`) instead of going back
+  to the upstream's older release: as after a `--pre` train run `--from`
+  past its upstream.
+- **`release train run --pre`** (same options): the train on GitHub with
+  pre-releases only, the way `local` tries it on this Mac. Per member, in
+  order: each pin to a member in the train goes to that member's `-pre`
+  (the one this run cut, or one cut before for a version that is not
+  released), at the commit its tag names now; then a plain `release`, no
+  `--rc`, no `--release`. A member whose `-pre` tag is at its HEAD, its pins
+  current, is pre-released as it is and is not cut again, so a run again
+  after a failure goes on where it stopped. As in `run`: `--next` for a
+  released member that needs a re-pin, the stop for missing release notes,
+  `--pin-only`. A `release: false` member is left out (it publishes, and a
+  pre-release is nothing to publish). Since `--rc` and `--release` refuse a pin on a `-pre`, the
+  releases follow by a plain `release train run`, upstreams first, each
+  downstream re-pinned from the `-pre` to the release.
 - **`release train local [--check | --strict] [--from M] [--only M…] [--skip M…]`**:
   builds the members from their checkouts, in train order, to try a change in
   an upstream with its downstreams before any release. Per member: each pin's

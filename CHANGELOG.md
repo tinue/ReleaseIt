@@ -2,6 +2,10 @@
 
 ## [0.6.0] - work in progress
 
+- **`release train run --pre`**: the train with pre-releases only: each member gets a plain `release`, pinned to its upstreams' `-pre` tags, none a release candidate or release; a member already pre-released at its HEAD is not cut again. A later `release train run` releases them, upstreams first, and re-pins each downstream to the release.
+- **Pins by commit**: `read.commit` (and `read.commit_file`) says where a pin records the commit it pinned. A re-cut `-pre` moves its tag: `release pins` flags such a pin `MOVED`, and `release pin` re-pins the same tag at its new commit.
+- **No pin goes back**: `release train run` stops when a pin is on a `-pre` whose upstream has no release of it, instead of re-pinning it to an older release.
+
 ## [0.5.0] - 2026-12-16
 
 - **ReleaseIt installs itself**: after `release`, `--rc` and `--release`, ReleaseIt's own release runs `./install.sh`, so `release` on PATH is always the version just released.
