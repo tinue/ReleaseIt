@@ -1,5 +1,7 @@
 # Changelog
 
+## [0.6.0] - work in progress
+
 ## [0.5.0] - 2026-12-16
 
 - **ReleaseIt installs itself**: after `release`, `--rc` and `--release`, ReleaseIt's own release runs `./install.sh`, so `release` on PATH is always the version just released.
