@@ -1,5 +1,7 @@
 # Changelog
 
+## [0.5.0] - work in progress
+
 ## [0.4.1] - 2026-12-16
 
 - **Pins**: `pins:` in `release.yaml` names the releases of other projects a project is built against. `release pins` shows them against their upstreams' releases (`PRE`, `GONE`, `STALE`); `release pin NAME [TAG]` re-pins one with the pin's own verifying `update` command (given the tag and its commit, 40 or 64 hex digits), commits only the pin's files and pushes.
