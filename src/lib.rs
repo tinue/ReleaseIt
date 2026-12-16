@@ -10,6 +10,7 @@ pub mod git;
 pub mod install;
 pub mod modes;
 pub mod pins;
+pub mod project_list;
 pub mod sh;
 pub mod train;
 pub mod ui;

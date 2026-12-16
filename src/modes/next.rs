@@ -1,6 +1,7 @@
 //! `release --next [--version X.Y.Z]`: from main, cut the next dev branch,
 //! bump the version file, open a new "## [X.Y.Z] - <wip>" CHANGELOG section,
-//! commit, push. Pure git + file edits, no GitHub calls. With
+//! commit, push, and record the new branch in the project list
+//! (`~/Development/1-ProjectList`). Pure git + file edits, no GitHub calls. With
 //! `branching: trunk` no branch is cut: the bump is committed on main or the
 //! maintenance branch it runs on.
 
@@ -8,6 +9,7 @@ use crate::changelog;
 use crate::config::Branching;
 use crate::ctx::Ctx;
 use crate::git::{self, StashGuard};
+use crate::project_list;
 use crate::sh;
 use crate::version::{self, VersionFile};
 use anyhow::{Result, bail};
@@ -44,6 +46,7 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
 
     commit_bump(ctx, &vf, &current, &next, &format!("Bump version to {next}"))?;
     ctx.run("git", &["push", "-u", "origin", &branch])?;
+    project_list::record_branch(ctx, &ctx.root, &branch);
 
     if ctx.dry_run {
         println!("Done.  [dry-run] No changes made.");

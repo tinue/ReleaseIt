@@ -199,8 +199,27 @@ fn full_cycle() {
     assert!(gh_log(&env).contains("release edit v0.1.0-pre --tag v0.1.0"));
     assert!(env.gh.state.join("v0.1.0.json").exists());
 
-    // --next: dev-0.1.1 from main with bumped version and a new section.
+    // --next: dev-0.1.1 from main with bumped version and a new section,
+    // recorded in the project list next to the checkout.
+    let list_dir = env.work.parent().unwrap().join("1-ProjectList");
+    fs::create_dir_all(&list_dir).unwrap();
+    git(&list_dir, &["init", "-q", "-b", "main"]);
+    git(&list_dir, &["config", "user.email", "t@example.com"]);
+    git(&list_dir, &["config", "user.name", "Test"]);
+    let list = "default_branch: main\nrepositories:\n  misc:\n    - demo:      # the checkout\n      - dir=work\n      - branch=dev-0.1.0\n";
+    fs::write(list_dir.join("repositories.yaml"), list).unwrap();
+    git(&list_dir, &["add", "."]);
+    git(&list_dir, &["commit", "-q", "-m", "init"]);
+    let list_remote = env.work.parent().unwrap().join("list.git");
+    git(&list_dir, &["init", "-q", "--bare", "-b", "main", list_remote.to_str().unwrap()]);
+    git(&list_dir, &["remote", "add", "origin", list_remote.to_str().unwrap()]);
+    git(&list_dir, &["push", "-q", "-u", "origin", "main"]);
     ok(&env, &["--yes", "--next"]);
+    assert_eq!(
+        fs::read_to_string(list_dir.join("repositories.yaml")).unwrap(),
+        list.replace("dev-0.1.0", "dev-0.1.1")
+    );
+    assert_eq!(git(&list_remote, &["log", "-1", "--format=%s", "main"]), "demo: dev-0.1.1");
     assert_eq!(git(&env.work, &["rev-parse", "--abbrev-ref", "HEAD"]), "dev-0.1.1");
     assert!(fs::read_to_string(env.work.join("Cargo.toml")).unwrap().contains("version = \"0.1.1\""));
     let cl = fs::read_to_string(env.work.join("CHANGELOG.md")).unwrap();

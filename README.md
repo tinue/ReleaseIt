@@ -90,7 +90,11 @@ started there.
 4. **`release --next [--version X.Y.Z]`**: from main, cut
    `dev-<next>` (default bump per config), bump the version file, run
    `after_bump`, insert a new `## [<next>] - <wip_marker>` section, commit,
-   push.
+   push. If the checkout is listed in `~/Development/1-ProjectList/repositories.yaml`
+   (`dir=` relative to `~/Development`), its `branch=` there is set to the new
+   branch, and that file alone is committed and pushed (`RELEASEIT_PROJECT_LIST`
+   names another file). A file with changes of its own is updated but not
+   committed; any failure is only a warning.
 
 Why a separate `-pre` tag: pre-releases are re-cut many times per version, but
 the real tag must be created exactly once, on the release commit on main.
