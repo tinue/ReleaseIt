@@ -76,13 +76,24 @@ pub(super) fn repo_of(url: &str) -> Option<String> {
 /// it or above it, up to the repository's top, or else the one `train:` of
 /// the project's release.yaml names, which must list the project.
 pub fn find(dir: &Path) -> Result<PathBuf> {
+    find_if_any(dir)?.with_context(|| {
+        format!(
+            "no {FILE_NAME} here or above, up to the repository's top, and no `train:` in a release.yaml that names one.\n  \
+             Give it with -f FILE."
+        )
+    })
+}
+
+/// `find`, or None when nothing says there is a train. A `train:` that leads
+/// nowhere is an error all the same.
+pub(super) fn find_if_any(dir: &Path) -> Result<Option<PathBuf>> {
     let here = std::fs::canonicalize(dir).with_context(|| format!("no directory {}", dir.display()))?;
     let top = sh::try_capture("git", &["-C", sh::path_str(&here)?, "rev-parse", "--show-toplevel"])
         .and_then(|t| std::fs::canonicalize(t).ok())
         .unwrap_or_else(|| here.clone());
     let up: Vec<&Path> = here.ancestors().take_while(|d| d.starts_with(&top)).collect();
     if let Some(d) = up.iter().find(|d| d.join(FILE_NAME).is_file()) {
-        return Ok(if *d == here { dir.join(FILE_NAME) } else { d.join(FILE_NAME) });
+        return Ok(Some(if *d == here { dir.join(FILE_NAME) } else { d.join(FILE_NAME) }));
     }
     let project = up.iter().find(|d| d.join(crate::config::FILE_NAME).is_file());
     let named = match project {
@@ -90,10 +101,7 @@ pub fn find(dir: &Path) -> Result<PathBuf> {
         None => None,
     };
     let Some((project, train)) = named else {
-        bail!(
-            "no {FILE_NAME} here or above, up to the repository's top, and no `train:` in a release.yaml that names one.\n  \
-             Give it with -f FILE."
-        );
+        return Ok(None);
     };
     let file = std::fs::canonicalize(project.join(&train))
         .with_context(|| format!("{}: train: {} does not exist", project.join(crate::config::FILE_NAME).display(), train.display()))?;
@@ -102,7 +110,7 @@ pub fn find(dir: &Path) -> Result<PathBuf> {
     if !listed {
         bail!("{}: `train:` leads to {}, which does not list this project", project.join(crate::config::FILE_NAME).display(), file.display());
     }
-    Ok(file)
+    Ok(Some(file))
 }
 
 fn read(file: &Path) -> Result<TrainFile> {
@@ -149,6 +157,20 @@ impl Train {
 
     pub(super) fn print_file(&self) {
         println!("Train: {}", self.file.display());
+    }
+
+    /// Only the member at `root` and what it is built on, directly or through
+    /// others, upstreams first; it is the last one. None when it is no member.
+    pub(super) fn with_upstreams(self, root: &Path) -> Option<Vec<Member>> {
+        let me = self.members.iter().position(|m| m.root == root)?;
+        let mut wanted = vec![me];
+        for &i in self.order.iter().rev() {
+            if wanted.contains(&i) {
+                wanted.extend(self.members[i].pins.iter().filter_map(|p| upstream_of(&self.members, p)));
+            }
+        }
+        let mut members: Vec<Option<Member>> = self.members.into_iter().map(Some).collect();
+        self.order.iter().filter(|i| **i != me && wanted.contains(i)).chain([&me]).map(|&i| members[i].take()).collect()
     }
 }
 

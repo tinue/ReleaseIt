@@ -8,6 +8,7 @@
   - A released or empty member below something new is reported with the steps to take. The train no longer runs `--next` by itself, nor does it stop halfway for release notes.
   - Files changed after a release, with `--next` forgotten, are an error instead of being left out silently.
   - The summary names the members, also the skipped ones.
+- **`release status`**: how a project stands: git, its (pre-)release and what is not in it, whether an upstream needs a (pre-)release first or it can be released on its own, and whether version and branch are right. `release train status` reports the same for every member, after a verdict on the whole train. Exit code 1 when something is not in order.
 - **The train starts anywhere**: `release-train.yaml` is looked for in the directory and above it, then through the new `train:` in `release.yaml`.
 - **`release --local`**: one project built here against the checkouts of what it pins.
 - **GitHub builds are dispatched only**: `kind: github-tag-push` is gone; such a project is refused before its tag is pushed. Its workflow becomes `workflow_dispatch` without a publish job, and the step `github-dispatch`. An artifact without `as:` keeps its file name.

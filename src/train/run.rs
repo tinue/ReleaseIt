@@ -1,47 +1,12 @@
-//! `release train` (pre-releases, candidates, releases), `--next` and `status`.
+//! `release train` (pre-releases, candidates, releases) and `--next`.
 
 use super::facts::{self, Facts};
 use super::file::{Member, Train};
 use super::plan::{self, Action, Mode, Plan, Selection, Step};
 use crate::state::{Phase, Pre};
 use crate::ui::Ui;
-use crate::{gh, git, pins, sh};
+use crate::{gh, git, sh};
 use anyhow::{Context, Result, bail};
-
-/// `release train status`.
-pub fn status(train: &Train) -> Result<()> {
-    train.print_file();
-    let facts = facts::collect(&train.members)?;
-    let pins = std::thread::scope(|s| {
-        let threads: Vec<Vec<_>> = train
-            .members
-            .iter()
-            .map(|m| m.pins.iter().map(|p| s.spawn(|| pins::status(&m.root, p))).collect())
-            .collect();
-        let join = |list: Vec<std::thread::ScopedJoinHandle<_>>| {
-            list.into_iter().map(|t| t.join().expect("reading a pin")).collect::<Result<Vec<_>>>()
-        };
-        threads.into_iter().map(join).collect::<Result<Vec<_>>>()
-    })?;
-    for &i in &train.order {
-        let (m, f) = (&train.members[i], &facts[i]);
-        println!("{}  ({})", m.name, m.root.display());
-        println!("  {}", describe(f));
-        for (p, s) in m.pins.iter().zip(&pins[i]) {
-            let flags = s.flags(&p.tag_prefix);
-            let up = super::file::upstream_of(&train.members, p)
-                .map_or("outside the train".to_string(), |u| format!("member {}", train.members[u].name));
-            println!(
-                "  pin {:<10} {:<24} latest {:<24} {}  ({up})",
-                p.name,
-                s.pinned,
-                s.upstream.final_tag.as_deref().unwrap_or("-"),
-                if flags.is_empty() { "ok".to_string() } else { flags.join(" ") }
-            );
-        }
-    }
-    Ok(())
-}
 
 /// One line on the state of a member's version.
 fn describe(f: &Facts) -> String {

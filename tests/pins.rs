@@ -387,8 +387,8 @@ fn the_train_releases_upstreams_first() {
     let base = w.path("");
 
     let status = w.ok(&base, &["train", "status"]);
-    assert!(status.find("up  (").unwrap() < status.find("down  (").unwrap(), "{status}");
-    assert!(status.contains("0.1.0: not released; no pre-release") && status.contains("(member up)"), "{status}");
+    assert!(status.find("\nup 0.1.0  (").unwrap() < status.find("\ndown 0.1.0  (").unwrap(), "{status}");
+    assert!(status.contains("not released, no pre-release yet") && status.contains("waits for up: pre-release it first"), "{status}");
 
     // No candidates yet: both are named, nothing starts.
     let err = w.fails(&base, &["--yes", "train", "--release"]);
@@ -526,14 +526,20 @@ fn the_train_file_is_found_from_every_member() {
     };
     assert!(w.fails(&up, &["train", "status"]).contains("Give it with -f FILE"));
     train("../mono/release-train.yaml");
-    let expected: Vec<String> = w.ok(&work, &["train", "status"]).lines().skip(1).map(String::from).collect();
-    assert!(expected[0].starts_with("up  ("), "{expected:?}");
+    // up's release.yaml is not committed: shown in full, and exit code 1.
+    let status = |dir: &Path, more: &[&str]| {
+        let out = w.release(dir, &[&["train", "status"], more].concat());
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let expected: Vec<String> = status(&work, &[]).lines().skip(1).map(String::from).collect();
+    assert!(expected.iter().any(|l| l.starts_with("up 0.1.0  (")), "{expected:?}");
     for dir in [work.join("products/a"), work.join("vendor/lib"), up.clone()] {
-        let out = w.ok(&dir, &["train", "status"]);
+        let out = status(&dir, &[]);
         assert!(out.lines().next().unwrap().ends_with("/mono/release-train.yaml"), "{out}");
         assert_eq!(out.lines().skip(1).collect::<Vec<_>>(), expected);
     }
-    w.ok(w.tmp.path(), &["-C", "up", "train", "status"]);
+    assert!(String::from_utf8(w.release(w.tmp.path(), &["-C", "up", "train", "status"]).stdout).unwrap().contains("up 0.1.0  ("));
 
     // Wrong ways.
     train("../nowhere.yaml");
@@ -541,7 +547,7 @@ fn the_train_file_is_found_from_every_member() {
     fs::write(w.path("other.yaml"), "members:\n  - { name: a, path: mono/products/a }\n").unwrap();
     train("../other.yaml");
     assert!(w.fails(&up, &["train", "status"]).contains("other.yaml, which does not list this project"));
-    w.ok(&up, &["train", "status", "-f", "../mono/release-train.yaml"]);
+    status(&up, &["-f", "../mono/release-train.yaml"]);
 }
 
 #[test]
@@ -948,4 +954,111 @@ fn a_train_does_not_start_on_the_wrong_pins() {
     let err = w.fails(&base, &["--yes", "train"]);
     assert!(err.contains("without its commit: add `commit` to its `read`"), "{err}");
     assert_eq!(remote_commit(&up, "up-v0.1.0-pre"), head);
+}
+
+fn commit(work: &Path, file: &str) {
+    fs::write(work.join(file), "x\n").unwrap();
+    git(work, &["add", "."]);
+    git(work, &["commit", "-q", "-m", file]);
+}
+
+/// `release status` through a version's life; it changes nothing.
+#[test]
+fn status_of_one_product() {
+    let w = World::new();
+    let (up, down) = pre_train(&w);
+    // No train file reaches it: the upstream is known by its releases.
+    w.releases("me/up", &[("up-v0.0.9", false)]);
+    let out = w.ok(&down, &["status"]);
+    assert!(out.contains("Down 0.1.0  ("), "{out}");
+    assert!(out.contains("git       clean, pushed") && out.contains("no pre-release yet (no release yet)"), "{out}");
+    assert!(out.contains("(me/up, by its GitHub releases)") && out.contains("next      ok: 0.1.0 is in progress on 'dev-0.1.0'"), "{out}");
+
+    // With it, by its checkout.
+    let yaml = fs::read_to_string(down.join("release.yaml")).unwrap() + "train: ../release-train.yaml\n";
+    fs::write(down.join("release.yaml"), yaml).unwrap();
+    git(&down, &["commit", "-q", "-am", "train"]);
+    git(&down, &["push", "-q"]);
+    let out = w.ok(&down, &["status"]);
+    assert!(out.contains("waits for up: pre-release it first") && !out.contains("\nup "), "{out}");
+
+    w.ok(&w.path(""), &["--yes", "train"]);
+    let out = w.ok(&down, &["status"]);
+    assert!(out.contains("pre-release v0.1.0-pre is current"), "{out}");
+    assert!(out.contains("can be pre-released on its own; its release waits for up 0.1.0"), "{out}");
+
+    // Uncommitted, unpushed, behind: each is named, and nothing is touched.
+    let state = |d: &Path| (git(d, &["rev-parse", "HEAD"]), git(d, &["status", "--porcelain"]), git(d, &["ls-remote", "origin"]));
+    fs::write(up.join("new.txt"), "x").unwrap();
+    let before = state(&up);
+    let _ = fs::remove_file(w.gh.state.join("log"));
+    let out = String::from_utf8(w.release(&up, &["status"]).stdout).unwrap();
+    assert!(out.contains("uncommitted changes: new.txt") && out.contains("not in sync: 1 file not committed"), "{out}");
+    assert_eq!(state(&up), before);
+    let log = fs::read_to_string(w.gh.state.join("log")).unwrap();
+    assert!(log.lines().all(|l| l.starts_with("auth status") || l.starts_with("release view") || l.starts_with("release list")), "{log}");
+    commit(&up, "more.txt");
+    let out = w.release(&up, &["status"]);
+    assert_eq!(out.status.code(), Some(1));
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("1 unpushed commit(s)") && out.contains("2 files changed since up-v0.1.0-pre"), "{out}");
+    git(&up, &["push", "-q"]);
+    w.ok(&up, &["status"]);
+    git(&up, &["reset", "-q", "--hard", "HEAD~1"]);
+    let out = String::from_utf8(w.release(&up, &["status"]).stdout).unwrap();
+    assert!(out.contains("1 commit(s) behind") && out.contains("changed on origin, not pulled"), "{out}");
+    git(&up, &["pull", "-q"]);
+
+    // It is a word, not an option.
+    assert!(w.fails(&up, &["--rc", "status"]).contains("takes no mode option"));
+    assert!(w.fails(&up, &["statsu"]).contains("unrecognized subcommand"));
+    fs::write(w.gh.state.join("no-login"), "").unwrap();
+    assert!(w.fails(&up, &["status"]).contains("not logged in"));
+}
+
+/// Released is fine, until something changes before `--next`.
+#[test]
+fn status_of_a_released_train() {
+    let w = World::new();
+    let (up, down) = pre_train(&w);
+    let base = w.path("");
+    w.ok(&base, &["--yes", "train", "--rc"]);
+    let out = w.ok(&base, &["train", "status"]);
+    assert!(out.contains("all are release candidates"), "{out}");
+    w.ok(&base, &["--yes", "train", "--release"]);
+    let out = w.ok(&base, &["train", "status"]);
+    assert!(out.contains("Train ok: nothing to pre-release.\nFully released."), "{out}");
+    assert!(out.contains("ok: 0.1.0 is released, its next version is not started"), "{out}");
+
+    commit(&up, "late.txt");
+    git(&up, &["push", "-q"]);
+    let out = w.release(&base, &["train", "status"]);
+    assert_eq!(out.status.code(), Some(1));
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("NOT OK: 0.1.0 is released, but 1 file changed since on 'dev-0.1.0': release --next"), "{out}");
+    assert!(out.contains("Train NOT OK: `release train` would not start:") && out.contains("\ndown 0.1.0"), "{out}");
+    // One product's own --next, outside the train.
+    w.ok(&up, &["--yes", "--next"]);
+    let out = w.ok(&up, &["status"]);
+    assert!(out.contains("nothing in it yet (last release up-v0.1.0)") && out.contains("ok: 0.1.1 is in progress on 'dev-0.1.1'"), "{out}");
+    w.ok(&base, &["train", "status"]);
+
+    assert!(w.fails(&base, &["train", "--from", "up", "status"]).contains("shows the whole train"));
+    fs::write(down.join("release.yaml"), "name: [\n").unwrap();
+    assert!(w.fails(&base, &["train", "status"]).contains("member down"));
+}
+
+/// Files of another product in the repository do not concern this one.
+#[test]
+fn status_in_a_repository_with_several_products() {
+    let w = World::new();
+    let work = vendored_products(&w);
+    let of = |p: &str| {
+        let out = w.release(&work, &["-C", &format!("products/{p}"), "status"]);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    fs::write(work.join("products/b/new.txt"), "x").unwrap();
+    let (a, b) = (of("a"), of("b"));
+    assert!(a.contains("uncommitted changes") && !a.contains("not in sync"), "{a}");
+    assert!(b.contains("uncommitted changes") && b.contains("not in sync: 1 file not committed"), "{b}");
 }

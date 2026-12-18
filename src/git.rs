@@ -198,51 +198,95 @@ pub enum Strictness {
     Pushed,
 }
 
+/// How the checkout of a repository stands.
+#[derive(Debug, Clone, Default)]
+pub struct Checkout {
+    /// None: a detached HEAD.
+    pub branch: Option<String>,
+    /// Files changed and not committed, from the repository's top.
+    pub dirty: Vec<String>,
+    /// Commits the upstream branch does not have, and the other way round.
+    pub ahead: u64,
+    pub behind: u64,
+    /// The upstream branch, "origin/dev-1.0.0"; None when there is none.
+    pub upstream: Option<String>,
+    /// The upstream branch could not be fetched.
+    pub unreachable: bool,
+}
+
+impl Checkout {
+    /// What keeps the repository from `level`, one line per problem.
+    pub fn problems(&self, level: Strictness) -> Vec<String> {
+        let mut problems = Vec::new();
+        if level == Strictness::None {
+            return problems;
+        }
+        if !self.dirty.is_empty() {
+            let more = if self.dirty.len() > 5 { format!(" and {} more", self.dirty.len() - 5) } else { String::new() };
+            problems.push(format!("uncommitted changes: {}{more}", self.dirty[..self.dirty.len().min(5)].join(", ")));
+        }
+        if level < Strictness::Pushed {
+            return problems;
+        }
+        let Some(branch) = &self.branch else {
+            problems.push("not on a branch (detached HEAD)".to_string());
+            return problems;
+        };
+        let Some(up) = &self.upstream else {
+            problems.push(format!("'{branch}' has no upstream: git push -u origin {branch}"));
+            return problems;
+        };
+        if self.unreachable {
+            problems.push(format!("cannot fetch '{up}'"));
+        }
+        if self.ahead > 0 {
+            problems.push(format!("{} unpushed commit(s) on '{branch}'", self.ahead));
+        }
+        if self.behind > 0 {
+            problems.push(format!("'{branch}' is {} commit(s) behind '{up}'", self.behind));
+        }
+        problems
+    }
+}
+
 /// What keeps the repository at `dir` from `level`, one line per problem;
 /// empty when nothing does. `Pushed` fetches the branch's upstream.
 pub fn checkout_problems(dir: &std::path::Path, level: Strictness) -> Result<Vec<String>> {
+    Ok(checkout(dir, level)?.problems(level))
+}
+
+/// The state of the repository at `dir`, as far as `level` asks for it.
+pub fn checkout(dir: &std::path::Path, level: Strictness) -> Result<Checkout> {
     let d = sh::path_str(dir)?;
-    let mut problems = Vec::new();
+    let mut c = Checkout::default();
     if level == Strictness::None {
-        return Ok(problems);
+        return Ok(c);
     }
-    let status = sh::capture("git", &["-C", d, "status", "--porcelain"])?;
-    if !status.is_empty() {
-        // "XY path"; the captured output is trimmed, so the first line may have lost X's space.
-        let files: Vec<&str> = status
-            .lines()
-            .map(|l| l.trim_start().split_once(' ').map_or(l, |(_, p)| p.trim_start()))
-            .collect();
-        let more = if files.len() > 5 { format!(" and {} more", files.len() - 5) } else { String::new() };
-        problems.push(format!("uncommitted changes: {}{more}", files[..files.len().min(5)].join(", ")));
-    }
+    // "XY path"; the captured output is trimmed, so the first line may have lost X's space.
+    c.dirty = sh::capture("git", &["-C", d, "status", "--porcelain"])?
+        .lines()
+        .map(|l| l.trim_start().split_once(' ').map_or(l, |(_, p)| p.trim_start()).to_string())
+        .collect();
     if level < Strictness::Pushed {
-        return Ok(problems);
+        return Ok(c);
     }
-    let branch = sh::capture("git", &["-C", d, "rev-parse", "--abbrev-ref", "HEAD"])?;
-    if branch == "HEAD" {
-        problems.push("not on a branch (detached HEAD)".to_string());
-        return Ok(problems);
+    // Also names the branch of a repository without commits.
+    c.branch = sh::try_capture("git", &["-C", d, "symbolic-ref", "--short", "-q", "HEAD"]).filter(|b| !b.is_empty());
+    if c.branch.is_none() {
+        return Ok(c);
     }
-    let Some(up) = sh::try_capture("git", &["-C", d, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
-        .filter(|u| !u.is_empty())
-    else {
-        problems.push(format!("'{branch}' has no upstream: git push -u origin {branch}"));
-        return Ok(problems);
+    c.upstream = sh::try_capture("git", &["-C", d, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        .filter(|u| !u.is_empty());
+    let Some(up) = &c.upstream else {
+        return Ok(c);
     };
-    let (remote, remote_branch) = up.split_once('/').unwrap_or(("origin", &up));
+    let (remote, remote_branch) = up.split_once('/').unwrap_or(("origin", up));
     if !sh::succeeds("git", &["-C", d, "fetch", "-q", remote, remote_branch]) {
-        problems.push(format!("cannot fetch '{up}'"));
-        return Ok(problems);
+        c.unreachable = true;
+        return Ok(c);
     }
     let counts = sh::capture("git", &["-C", d, "rev-list", "--left-right", "--count", "HEAD...@{u}"])?;
     let mut n = counts.split_whitespace().map(|x| x.parse::<u64>().unwrap_or(0));
-    let (ahead, behind) = (n.next().unwrap_or(0), n.next().unwrap_or(0));
-    if ahead > 0 {
-        problems.push(format!("{ahead} unpushed commit(s) on '{branch}'"));
-    }
-    if behind > 0 {
-        problems.push(format!("'{branch}' is {behind} commit(s) behind '{up}'"));
-    }
-    Ok(problems)
+    (c.ahead, c.behind) = (n.next().unwrap_or(0), n.next().unwrap_or(0));
+    Ok(c)
 }

@@ -42,11 +42,12 @@ release --local         build and install here, against the checkouts of what it
 release --attach RUN    finish the pre-release with CI run RUN, started earlier
 release ios             iOS TestFlight upload            (projects with an appstore: section)
 release ios --release   App Store Connect version setup
+release status          how it stands: git, release, upstreams, version and branch
 release pins            the releases this project pins, against their upstreams
 release pin NAME [TAG]  re-pin NAME (default: its upstream's newest release); commit, push
 release train           several projects, in the order of their pins (release-train.yaml):
                         pre-releases; --rc, --release, --next, --local as for one project
-release train status    how each of them stands
+release train status    how the train and each of them stand
 ```
 
 Global options: `--dry-run` prints every state-changing action instead of
@@ -321,6 +322,42 @@ With `branching: trunk`:
 
 `branching: dev` (the default) is the cycle described above, unchanged.
 
+## How it stands: `release status`
+
+`release status` reports on one project, `release train status` first on the
+whole train and then on every member in train order. Both only read (they fetch
+branches and tags) and take no mode option.
+
+```
+sde 1.1.0  (/…/Sharp-Data-Exchange)
+  git       clean, pushed
+  release   not in sync: 3 files changed since v1.1.0-pre (on GitHub: pre-release v1.1.0-pre)
+  upstream  cuasm v1.1.0-pre: needs a pre-release first (4 files changed since v1.1.0-pre)
+            waits for cuasm: pre-release it first
+  next      ok: 1.1.0 is in progress on 'dev-1.1.0'
+```
+
+- **git**: the repository: uncommitted, unpushed or missing commits, a branch
+  no release is made from, a main that is ahead.
+- **release**: released, release candidate, pre-release, or not in sync:
+  something was changed (committed, uncommitted, or on origin and not pulled)
+  that is not in the (pre-)release on GitHub. Files of another product in the
+  same repository do not count.
+- **upstream**: for each pin whether its upstream needs a (pre-)release first,
+  the pin is to be renewed, or all is well; the last line says whether the
+  project can be released on its own now. The upstreams' checkouts are found
+  through the train file; without one, their GitHub releases decide. An
+  upstream can be released by itself or with the train.
+- **next**: whether version and branch are right: released and unchanged since,
+  or a version under way on its branch. `NOT OK` when a released version was
+  changed (`release --next` was forgotten), origin has a later dev branch, or
+  branch and version do not match.
+
+The exit code is 0 when `release` or `release train` could start, also when
+there is something to pre-release or an upstream to wait for. It is 1 when
+something is not in order (after the full report), or when the status cannot be
+read, e.g. because of a broken `release.yaml`.
+
 ## Pins and the release train
 
 A project built against another project's release says so in `pins:`, one
@@ -399,7 +436,7 @@ The options are the single project's, for every member, upstreams first:
 | `release train --release` | the candidates released: re-pinned to the upstreams' releases, built again if that changed them, promoted |
 | `release train --next` | the next version of every released member |
 | `release train --local` | the members built from their checkouts |
-| `release train status` | how each member stands, and its pins |
+| `release train status` | how the train and each member stand ([below](#how-it-stands-release-status)) |
 
 A downstream of a member in the train is therefore built twice, as the candidate
 and on the final pins: no release ever names a `-pre`, and what is released is

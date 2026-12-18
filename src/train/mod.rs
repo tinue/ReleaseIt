@@ -26,7 +26,8 @@
 //! members. `file` reads the members, `facts` finds out how each stands,
 //! `plan` decides everything before anything is changed, `run` carries it
 //! out. All of it comes from the repositories, so after a failure the same
-//! command goes on where the train stopped.
+//! command goes on where the train stopped. `report` says how all of it stands
+//! (`status`), for the train or one project.
 //!
 //! `local` builds the members from their checkouts instead, in the same order:
 //! each pin's `local` command with the upstream's path, then `local_build`. No
@@ -36,9 +37,11 @@ pub mod facts;
 mod file;
 mod local;
 pub mod plan;
+mod report;
 mod run;
 
 pub use file::{FILE_NAME, Select, Train, find};
 pub use local::{local, local_one};
 pub use plan::Mode;
-pub use run::{next, run, status};
+pub use report::{status, status_one};
+pub use run::{next, run};

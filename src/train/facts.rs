@@ -4,7 +4,7 @@
 use super::file::{Member, upstream_of};
 use crate::changelog;
 use crate::config::{Branching, Config, PinCfg};
-use crate::git::{self, Strictness};
+use crate::git::{self, Checkout, Strictness};
 use crate::state::{Phase, Pre, Project};
 use crate::{pins, sh};
 use anyhow::{Context, Result};
@@ -57,11 +57,24 @@ pub struct Version {
     /// Its build step is of a kind that is gone.
     pub unbuildable: Option<String>,
     pub dev: bool,
+    /// The files since the commit of an outdated pre-release; None when
+    /// nothing says which (or it is not outdated).
+    pub since_pre: Option<Vec<String>>,
+    /// Its own files that are changed and not committed.
+    pub dirty: Vec<String>,
+    /// Its own files that commits on origin change and the checkout lacks.
+    pub incoming: Vec<String>,
+    /// The branch is none a release is made from.
+    pub wrong_branch: Option<String>,
+    /// The version the branch's name stands for (`next.branch`).
+    pub branch_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
     pub name: String,
+    /// Its whole repository's checkout.
+    pub git: Checkout,
     /// For `release -C`.
     pub dir: String,
     pub changelog: String,
@@ -102,7 +115,9 @@ pub fn collect(members: &[Member]) -> Result<Vec<Facts>> {
 }
 
 fn of(members: &[Member], m: &Member) -> Result<Facts> {
-    let version = m.project().map(|p| version(&p)).transpose()?;
+    let top = sh::capture("git", &["-C", sh::path_str(&m.root)?, "rev-parse", "--show-toplevel"])?;
+    let git = git::checkout(Path::new(&top), Strictness::Pushed)?;
+    let version = m.project().map(|p| version(&p, &git)).transpose()?;
     let base = version.as_ref().and_then(|v| v.last_final.clone());
     // Each asks its upstream's remote: at the same time.
     let pins = std::thread::scope(|s| {
@@ -111,6 +126,7 @@ fn of(members: &[Member], m: &Member) -> Result<Facts> {
     })?;
     Ok(Facts {
         name: m.name.clone(),
+        git,
         dir: m.root.display().to_string(),
         changelog: m.cfg.as_ref().map(|c| c.changelog.file.display().to_string()).unwrap_or_default(),
         version,
@@ -140,7 +156,7 @@ fn pin(members: &[Member], m: &Member, p: &PinCfg, last: Option<&str>) -> Result
     })
 }
 
-fn version(p: &Project) -> Result<Version> {
+fn version(p: &Project, git: &Checkout) -> Result<Version> {
     let version = p.version()?;
     let tag = p.tag(&version);
     let tags = p.remote_tags()?;
@@ -153,16 +169,29 @@ fn version(p: &Project) -> Result<Version> {
     let text = std::fs::read_to_string(p.root.join(&p.cfg.changelog.file)).unwrap_or_default();
     let released = phase == Phase::Released;
     let (late, late_shared) = if released { (p.changed_since(&tag)?, p.shared_since(&tag)?) } else { (vec![], 0) };
+    let mut dirty = p.own_dirty(&git.dirty)?;
+    let mut incoming = if git.behind > 0 { p.incoming()? } else { vec![] };
+    if released {
+        // As with `late`: shared files are no reason for a next version.
+        (dirty, incoming) = (p.in_own_dir(dirty)?, p.in_own_dir(incoming)?);
+    }
+    let since_pre = match &pre {
+        Pre::Outdated(c) => p.files_since(c)?,
+        _ => None,
+    };
+    let wrong_branch = wrong_branch(p.cfg, git);
     Ok(Version {
         dated: phase != Phase::Empty && !changelog::is_open(&text, &version, &p.cfg.changelog.wip_marker),
-        only_pins_changed: match &pre {
-            Pre::Outdated(c) => p.files_since(c)?.is_some_and(|f| p.all_pin_files(&f).unwrap_or(false)),
-            _ => false,
-        },
+        only_pins_changed: since_pre.as_ref().is_some_and(|f| p.all_pin_files(f).unwrap_or(false)),
+        since_pre,
+        dirty,
+        incoming,
+        branch_version: git.branch.as_deref().and_then(|b| branch_version(p.cfg, b)).map(String::from),
         late,
         late_shared,
         commits: if phase == Phase::Empty { p.commits_since(last_final.as_deref())? } else { 0 },
-        problems: checkout(p.root, p.cfg, phase)?,
+        problems: checkout(p, git, phase, wrong_branch.as_deref())?,
+        wrong_branch,
         newer_branch: newer_branch(p, &version)?,
         unbuildable: p.cfg.unbuildable(),
         dev: p.cfg.branching == Branching::Dev,
@@ -176,27 +205,48 @@ fn version(p: &Project) -> Result<Version> {
 
 /// What keeps the checkout from being released: changes, commits not pushed,
 /// the wrong branch, a main the branch does not contain.
-fn checkout(root: &Path, cfg: &Config, phase: Phase) -> Result<Vec<String>> {
-    let r = sh::path_str(root)?;
-    let top = sh::capture("git", &["-C", r, "rev-parse", "--show-toplevel"])?;
-    let mut problems = git::checkout_problems(Path::new(&top), Strictness::Pushed)?;
-    let branch = sh::capture("git", &["-C", r, "rev-parse", "--abbrev-ref", "HEAD"])?;
-    let main = &cfg.main_branch;
-    match cfg.branching {
-        Branching::Dev if branch == *main => problems.push(format!("on '{main}', not on a development branch")),
-        Branching::Trunk if !cfg.is_trunk_release_branch(&branch) && branch != "HEAD" => {
-            problems.push(format!("on '{branch}', not on '{main}' or a maintenance branch"));
+fn checkout(p: &Project, git: &Checkout, phase: Phase, wrong_branch: Option<&str>) -> Result<Vec<String>> {
+    let mut problems = git.problems(Strictness::Pushed);
+    problems.extend(wrong_branch.map(String::from));
+    // Once released, main is ahead of the branch by the release's commit.
+    if let Some(branch) = &git.branch
+        && wrong_branch.is_none()
+        && p.cfg.branching == Branching::Dev
+        && phase == Phase::Open
+    {
+        let (r, main) = (sh::path_str(p.root)?, &p.cfg.main_branch);
+        sh::capture("git", &["-C", r, "fetch", "-q", "origin", main])?;
+        if !sh::succeeds("git", &["-C", r, "merge-base", "--is-ancestor", &format!("origin/{main}"), "HEAD"]) {
+            problems.push(format!("{main} has commits that are not on '{branch}':  git merge origin/{main}"));
         }
-        // Once released, main is ahead of the branch by the release's commit.
-        Branching::Dev if phase == Phase::Open && branch != "HEAD" => {
-            sh::capture("git", &["-C", r, "fetch", "-q", "origin", main])?;
-            if !sh::succeeds("git", &["-C", r, "merge-base", "--is-ancestor", &format!("origin/{main}"), "HEAD"]) {
-                problems.push(format!("{main} has commits that are not on '{branch}':  git merge origin/{main}"));
-            }
-        }
-        _ => {}
     }
     Ok(problems)
+}
+
+/// Why no release is made from the branch that is checked out.
+fn wrong_branch(cfg: &Config, git: &Checkout) -> Option<String> {
+    let (branch, main) = (git.branch.as_ref()?, &cfg.main_branch);
+    match cfg.branching {
+        Branching::Dev if branch == main => Some(format!("on '{main}', not on a development branch")),
+        Branching::Trunk if !cfg.is_trunk_release_branch(branch) => {
+            Some(format!("on '{branch}', not on '{main}' or a maintenance branch"))
+        }
+        _ => None,
+    }
+}
+
+/// The version the name of a dev branch stands for: "1.1.0" of "dev-1.1.0".
+fn branch_version<'b>(cfg: &Config, branch: &'b str) -> Option<&'b str> {
+    if cfg.branching != Branching::Dev {
+        return None;
+    }
+    let (before, after) = cfg.next.branch.split_once("{version}")?;
+    let v = branch.strip_prefix(before)?.strip_suffix(after)?;
+    number(v).map(|_| v)
+}
+
+fn number(version: &str) -> Option<Vec<u64>> {
+    pins::version_of(&format!("v{version}"), "")
 }
 
 /// The dev branch of the latest version after `version` on origin: the
@@ -205,15 +255,11 @@ fn newer_branch(p: &Project, version: &str) -> Result<Option<String>> {
     if p.cfg.branching != Branching::Dev {
         return Ok(None);
     }
-    let Some((before, after)) = p.cfg.next.branch.split_once("{version}") else {
-        return Ok(None);
-    };
-    let number = |v: &str| pins::version_of(&format!("v{v}"), "");
     let heads = sh::capture("git", &["-C", sh::path_str(p.root)?, "ls-remote", "--heads", "origin"])?;
     Ok(heads
         .lines()
         .filter_map(|l| l.split_once("refs/heads/").map(|(_, b)| b))
-        .filter_map(|b| Some((number(b.strip_prefix(before)?.strip_suffix(after)?)?, b)))
+        .filter_map(|b| Some((number(branch_version(p.cfg, b)?)?, b)))
         .filter(|(v, _)| number(version).is_some_and(|have| *v > have))
         .max()
         .map(|(_, b)| b.to_string()))

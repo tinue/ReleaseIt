@@ -14,11 +14,12 @@ use std::path::{Path, PathBuf};
 ///   release --next       start the next cycle: cut dev-X.Y.Z from main, bump version
 ///   release --attach RUN finish the pre-release with CI run RUN, started earlier
 ///   release --local      build and install here, against the checkouts of what it pins
+///   release status       how it stands: git, release, upstreams, version; changes nothing
 ///   release pins         the releases this project pins, against their upstreams
 ///   release pin NAME     re-pin NAME to its upstream's newest release (or TAG)
 ///   release train        several projects in the order of their pins (release-train.yaml):
 ///                        pre-releases; --rc, --release, --next and --local as for one
-///   release train status how each of them stands
+///   release train status how the train and each of them stand
 #[derive(Parser)]
 #[command(name = "release", disable_version_flag = true, verbatim_doc_comment)]
 #[command(group(ArgGroup::new("mode").args(["rc", "reopen", "release", "next", "build_only", "attach", "local"])))]
@@ -93,6 +94,9 @@ enum Cmd {
         #[arg(long)]
         release: bool,
     },
+    /// How the project stands: git, its (pre-)release, what it is built on, its
+    /// version and branch. Changes nothing; exits 1 when something is not in order.
+    Status,
     /// The releases this project pins (`pins:`), against their upstreams' releases.
     Pins,
     /// Re-pin NAME to its upstream's newest final release, or to TAG; commit and push.
@@ -136,7 +140,8 @@ struct TrainMode {
 
 #[derive(Subcommand)]
 enum TrainAction {
-    /// How each member stands, and its pins; changes nothing.
+    /// How the train and each member stand; changes nothing. Exits 1 when the
+    /// train is not in order.
     Status,
     /// Gone.
     #[command(hide = true)]
@@ -157,6 +162,14 @@ fn main() {
         eprintln!("Error: {e:#}");
         std::process::exit(1);
     }
+}
+
+/// The end of a status: 1 when something is not in order.
+fn done(in_order: bool) -> Result<()> {
+    if !in_order {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn run_train(
@@ -183,7 +196,12 @@ fn run_train(
         Some(TrainAction::Local { .. }) => bail!("`release train local` is now `release train --local`"),
         Some(TrainAction::Status) => {
             anyhow::ensure!(!optioned, "release train status takes no mode option");
-            return train::status(&load()?);
+            anyhow::ensure!(level == Strictness::None, "--check and --strict go with --local");
+            anyhow::ensure!(
+                select.from.is_none() && select.only.is_empty() && select.skip.is_empty() && select.pin_only.is_empty(),
+                "release train status shows the whole train: no --from, --only, --skip or --pin-only"
+            );
+            return done(train::status(&load()?)?);
         }
         None => {}
     }
@@ -226,6 +244,10 @@ fn real_main() -> Result<()> {
         Some(Cmd::Ios { build_only, release }) => {
             anyhow::ensure!(!mode_flags, "put ios options after the subcommand: release ios --release");
             return appstore::ios::run(&ctx, build_only, release);
+        }
+        Some(Cmd::Status) => {
+            anyhow::ensure!(!mode_flags, "release status takes no mode option");
+            return done(train::status_one(&ctx.root)?);
         }
         Some(Cmd::Pins) => {
             anyhow::ensure!(!mode_flags, "release pins takes no mode option");

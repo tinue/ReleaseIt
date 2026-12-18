@@ -353,7 +353,7 @@ fn check_by_commit(m: &Facts, repins: &[(usize, String)], plan: &mut Plan) {
 /// Whether `tag` is something new for `pin`: a later version, the release of
 /// the pre-release it names, or the same `-pre` at another commit. Never an
 /// older one.
-fn newer(pin: &Pin, tag: &str) -> bool {
+pub(super) fn newer(pin: &Pin, tag: &str) -> bool {
     if pin.tag == tag {
         return is_pre(tag) && !pin.current;
     }
@@ -375,17 +375,18 @@ fn downstreams(facts: &[Facts], sel: &Selection, i: usize) -> Vec<String> {
 }
 
 /// "1.1.0" of "up-v1.1.0-pre".
-fn number<'a>(tag: &'a str, prefix: &str) -> &'a str {
+pub(super) fn number<'a>(tag: &'a str, prefix: &str) -> &'a str {
     let t = tag.strip_prefix(prefix).unwrap_or(tag);
     let t = t.strip_prefix('v').unwrap_or(t);
     t.strip_suffix("-pre").unwrap_or(t)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::git::Checkout;
 
-    fn version(number: &str, phase: Phase) -> Version {
+    pub(in crate::train) fn version(number: &str, phase: Phase) -> Version {
         Version {
             version: number.into(),
             tag: format!("v{number}"),
@@ -401,20 +402,25 @@ mod tests {
             newer_branch: None,
             unbuildable: None,
             dev: true,
+            since_pre: None,
+            dirty: vec![],
+            incoming: vec![],
+            wrong_branch: None,
+            branch_version: None,
         }
     }
 
-    fn on(up: usize, tag: &str) -> Pin {
+    pub(in crate::train) fn on(up: usize, tag: &str) -> Pin {
         Pin { name: format!("p{up}"), up: Some(up), tag: tag.into(), current: true, exists: true, by_commit: true, ..Pin::default() }
     }
 
-    fn facts(name: &str, v: Version, pins: Vec<Pin>) -> Facts {
-        Facts { name: name.into(), dir: format!("../{name}"), changelog: "CHANGELOG.md".into(), version: Some(v), pins }
+    pub(in crate::train) fn facts(name: &str, v: Version, pins: Vec<Pin>) -> Facts {
+        Facts { name: name.into(), dir: format!("../{name}"), changelog: "CHANGELOG.md".into(), version: Some(v), pins, git: Checkout { branch: Some("dev".into()), ..Checkout::default() } }
     }
 
     /// cuasm <- sde <- emu, in `phases`, with 1.1.0 under way and the last
     /// releases pinned.
-    fn chain(phases: [Phase; 3]) -> Vec<Facts> {
+    pub(in crate::train) fn chain(phases: [Phase; 3]) -> Vec<Facts> {
         let v = |p| version(if p == Phase::Released { "1.0.0" } else { "1.1.0" }, p);
         vec![
             facts("cuasm", v(phases[0]), vec![]),
@@ -424,7 +430,7 @@ mod tests {
     }
 
     /// All of `f` with a finished release candidate, pinned to each other's.
-    fn candidates() -> Vec<Facts> {
+    pub(in crate::train) fn candidates() -> Vec<Facts> {
         let mut f = chain([Phase::Open; 3]);
         for m in &mut f {
             let v = m.version.as_mut().unwrap();
@@ -434,7 +440,7 @@ mod tests {
         f
     }
 
-    fn v(f: &mut [Facts], i: usize) -> &mut Version {
+    pub(in crate::train) fn v(f: &mut [Facts], i: usize) -> &mut Version {
         f[i].version.as_mut().unwrap()
     }
 

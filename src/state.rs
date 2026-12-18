@@ -146,6 +146,25 @@ impl Project<'_> {
         Ok(files.filter(|f| !f.is_empty() && !of_another(f, &own, &products)).map(String::from).collect())
     }
 
+    /// The project's share of the uncommitted files `dirty` (as `git status`
+    /// names them).
+    pub fn own_dirty(&self, dirty: &[String]) -> Result<Vec<String>> {
+        // "old -> new" of a rename; names with special characters are quoted.
+        self.without_others(dirty.iter().map(|f| f.rsplit(" -> ").next().unwrap_or(f).trim_matches('"')))
+    }
+
+    /// The project's files that commits on the upstream branch change and the
+    /// checkout does not have.
+    pub fn incoming(&self) -> Result<Vec<String>> {
+        self.without_others(self.git(&["diff", "--name-only", "HEAD...@{u}", "--", ":/"])?.lines())
+    }
+
+    /// `files` (from the top) in the project's own directory.
+    pub fn in_own_dir(&self, files: Vec<String>) -> Result<Vec<String>> {
+        let own = self.git(&["rev-parse", "--show-prefix"])?;
+        Ok(files.into_iter().filter(|f| f.starts_with(&own)).collect())
+    }
+
     /// The directories of the repository's products, "" for its top.
     fn products(&self) -> Result<Vec<String>> {
         let out = self.git(&["ls-files", "--full-name", "--", ":/release.yaml", ":/**/release.yaml"])?;
