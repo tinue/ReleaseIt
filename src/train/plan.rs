@@ -191,7 +191,8 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
 
     let mut problems = v.problems.clone();
     problems.extend(stopped);
-    problems.extend(v.unbuildable.clone().filter(|_| action != Action::FinishRelease));
+    let builds = action != Action::FinishRelease && !(action == Action::Release && finished && repins.is_empty());
+    problems.extend(v.unbuildable.clone().filter(|_| builds));
     if action == Action::Release
         && let Some(why) = no_candidate(m, v)
     {
@@ -620,6 +621,10 @@ mod tests {
 
     #[test]
     fn every_problem_is_reported_at_once() {
+        // A candidate that is there is released without a build.
+        let mut f = candidates();
+        v(&mut f, 0).unbuildable = Some("gone".into());
+        assert!(all(&f, Mode::Release).problems.is_empty());
         let mut f = chain([Open, Released, Open]);
         v(&mut f, 0).problems = vec!["uncommitted changes: x".into(), "1 unpushed commit(s) on 'dev'".into()];
         v(&mut f, 2).newer_branch = Some("dev-1.2.0".into());

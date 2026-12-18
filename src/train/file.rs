@@ -43,8 +43,6 @@ pub(super) fn yes() -> bool {
 /// A member, read from its repository.
 pub struct Member {
     pub(super) name: String,
-    /// As the train file names it, for messages.
-    pub(super) dir: PathBuf,
     pub(super) root: PathBuf,
     /// `owner/repo` of its origin (or the URL of an origin elsewhere).
     pub(super) repo: String,
@@ -207,7 +205,6 @@ pub(super) fn load_all(file: &Path) -> Result<(Vec<Member>, Groups)> {
         };
         members.push(Member {
             name: m.name,
-            dir,
             root,
             repo,
             tag_prefix,

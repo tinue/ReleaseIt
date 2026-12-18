@@ -104,10 +104,14 @@ pub fn collect(members: &[Member]) -> Result<Vec<Facts>> {
 fn of(members: &[Member], m: &Member) -> Result<Facts> {
     let version = m.project().map(|p| version(&p)).transpose()?;
     let base = version.as_ref().and_then(|v| v.last_final.clone());
-    let pins = m.pins.iter().map(|p| pin(members, m, p, base.as_deref())).collect::<Result<_>>()?;
+    // Each asks its upstream's remote: at the same time.
+    let pins = std::thread::scope(|s| {
+        let threads: Vec<_> = m.pins.iter().map(|p| s.spawn(|| pin(members, m, p, base.as_deref()))).collect();
+        threads.into_iter().map(|t| t.join().expect("reading a pin")).collect::<Result<_>>()
+    })?;
     Ok(Facts {
         name: m.name.clone(),
-        dir: m.dir.display().to_string(),
+        dir: m.root.display().to_string(),
         changelog: m.cfg.as_ref().map(|c| c.changelog.file.display().to_string()).unwrap_or_default(),
         version,
         pins,
@@ -143,7 +147,7 @@ fn version(p: &Project) -> Result<Version> {
     let phase = p.phase(&tags)?;
     let last_final = p.last_final(&tags);
     if let Some(t) = &last_final {
-        p.fetch_tag(t)?;
+        p.need_final_tag(t)?;
     }
     let pre = p.pre()?;
     let text = std::fs::read_to_string(p.root.join(&p.cfg.changelog.file)).unwrap_or_default();

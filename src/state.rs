@@ -107,7 +107,9 @@ impl Project<'_> {
         let Some(commit) = git::remote_tag_commit_in(self.root, &tag)? else {
             return Ok(Pre::None);
         };
-        self.fetch_tag(&tag)?;
+        if !self.has_commit(&commit)? {
+            self.fetch_tag(&tag)?;
+        }
         if !self.files_since(&commit)?.is_some_and(|f| f.is_empty()) {
             return Ok(Pre::Outdated(commit));
         }
@@ -175,12 +177,21 @@ impl Project<'_> {
         self.git(&["fetch", "-q", "origin", &spec]).map(drop)
     }
 
+    fn has_commit(&self, commit: &str) -> Result<bool> {
+        Ok(sh::succeeds("git", &["-C", sh::path_str(self.root)?, "cat-file", "-e", &format!("{commit}^{{commit}}")]))
+    }
+
+    /// The final tag `tag`, from origin if it is not here. Final tags don't move.
+    pub fn need_final_tag(&self, tag: &str) -> Result<()> {
+        if self.has_commit(&format!("refs/tags/{tag}"))? { Ok(()) } else { self.fetch_tag(tag) }
+    }
+
     /// Commits since `tag` (None: since the start) that touch the project's
     /// directory or what its pins write, leaving out the ones ReleaseIt makes
     /// itself.
     pub fn commits_since(&self, tag: Option<&str>) -> Result<usize> {
         if let Some(t) = tag {
-            self.fetch_tag(t)?;
+            self.need_final_tag(t)?;
         }
         let range = tag.map_or("HEAD".to_string(), |t| format!("{t}..HEAD"));
         let pin_files = self.pin_files();
@@ -198,7 +209,7 @@ impl Project<'_> {
     /// Contents, not commits: on dev branching the tag is on main's squash
     /// commit, not in HEAD's history.
     pub fn changed_since(&self, tag: &str) -> Result<Vec<String>> {
-        self.fetch_tag(tag)?;
+        self.need_final_tag(tag)?;
         let out = self.git(&["diff", "--name-only", tag, "HEAD", "--", "."])?;
         Ok(out.lines().map(String::from).collect())
     }
