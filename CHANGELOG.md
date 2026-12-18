@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.6.0] - work in progress
+## [0.6.0] - 2026-12-18
 
 - **The release train takes the single product's options**: `release train` makes pre-releases, `--rc` release candidates, `--release` releases them, `--next` starts the next versions, `--local` builds the checkouts. `train run` and `train local` are gone and name their new forms.
   - `train --rc` pins each candidate to its upstreams' candidates (`-pre`); `train --release` wants a finished candidate of every member, re-pins to the releases, builds again and releases.
