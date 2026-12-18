@@ -16,7 +16,9 @@ use crate::ui;
 use crate::{appstore, gh, install, sh};
 use anyhow::{Context, Result, bail};
 
-pub fn run(ctx: &Ctx, rc: bool) -> Result<()> {
+/// `pre_pins`: the release train makes a candidate whose upstreams are
+/// candidates too; `--release` still refuses it until it is re-pinned.
+pub fn run(ctx: &Ctx, rc: bool, pre_pins: bool) -> Result<()> {
     gh::require()?;
     let branch = git::current_branch()?;
     git::require_release_branch(ctx, &branch, "A pre-release")?;
@@ -31,7 +33,7 @@ pub fn run(ctx: &Ctx, rc: bool) -> Result<()> {
         bail!("{why}.");
     }
     // A release candidate is what gets released: never against a pre-release.
-    crate::pins::guard(&ctx.root, &ctx.cfg.pins, rc)?;
+    crate::pins::guard(&ctx.root, &ctx.cfg.pins, rc && !pre_pins)?;
     // --rc on an open entry makes a new commit: whatever was built is not it.
     let open = changelog::is_open(&ctx.changelog_text()?, &ctx.version, &ctx.cfg.changelog.wip_marker);
     if !(rc && open) {

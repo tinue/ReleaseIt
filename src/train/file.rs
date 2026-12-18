@@ -59,72 +59,6 @@ impl Member {
     pub(super) fn project(&self) -> Option<Project<'_>> {
         self.cfg.as_ref().map(|cfg| Project { root: &self.root, cfg })
     }
-
-    pub(super) fn version(&self) -> Result<Option<String>> {
-        self.project().map(|p| p.version()).transpose()
-    }
-
-    pub(super) fn tag(&self, version: &str) -> String {
-        format!("{}v{version}", self.tag_prefix)
-    }
-
-    /// The member's release tags on origin; none without releases.
-    pub(super) fn remote_tags(&self) -> Result<Vec<String>> {
-        self.project().map_or(Ok(Vec::new()), |p| p.remote_tags())
-    }
-
-    pub(super) fn last_final(&self, tags: &[String]) -> Option<String> {
-        self.project().and_then(|p| p.last_final(tags))
-    }
-
-    pub(super) fn commits_since(&self, tag: Option<&str>) -> Result<usize> {
-        self.project().map_or(Ok(0), |p| p.commits_since(tag))
-    }
-
-    pub(super) fn notes(&self) -> Result<String> {
-        self.project().map_or(Ok(String::new()), |p| p.notes())
-    }
-
-    /// The commit its `-pre` tag of `version` names on origin, if any.
-    pub(super) fn pre_commit(&self, version: &str) -> Result<Option<String>> {
-        let tag = format!("refs/tags/{}-pre", self.tag(version));
-        let peeled = format!("{tag}^{{}}");
-        let out = sh::capture(
-            "git",
-            &["-C", sh::path_str(&self.root)?, "ls-remote", "origin", &tag, &peeled],
-        )?;
-        let refs: Vec<(&str, &str)> = out.lines().filter_map(|l| l.split_once('\t')).collect();
-        let pick = |name: &str| refs.iter().find(|(_, r)| *r == name).map(|(sha, _)| sha.to_string());
-        Ok(pick(&peeled).or_else(|| pick(&tag)))
-    }
-
-    /// Whether origin's `-pre` tag of `version` is at HEAD: pre-released as it is.
-    pub(super) fn pre_at_head(&self, version: &str) -> Result<bool> {
-        let Some(pre) = self.pre_commit(version)? else {
-            return Ok(false);
-        };
-        let head = sh::capture("git", &["-C", sh::path_str(&self.root)?, "rev-parse", "HEAD"])?;
-        Ok(pre.eq_ignore_ascii_case(&head))
-    }
-
-    /// Whether what its pins write differs from its release `tag`: outside
-    /// its directory (a library vendored beside several products), another
-    /// member's re-pin is a re-pin of this one too. Contents, not commits:
-    /// on dev branching the tag is on main's squash-merge, not on HEAD's
-    /// history.
-    pub(super) fn pins_changed_since(&self, tag: &str) -> Result<bool> {
-        if self.pins.is_empty() {
-            return Ok(false);
-        }
-        if let Some(p) = self.project() {
-            p.fetch_tag(tag)?;
-        }
-        let mut args: Vec<String> =
-            ["-C", sh::path_str(&self.root)?, "diff", "--name-only", tag, "HEAD", "--"].map(String::from).to_vec();
-        args.extend(self.pins.iter().flat_map(|p| p.files.iter().map(|f| f.display().to_string())));
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        Ok(!sh::capture("git", &args)?.is_empty())
-    }
 }
 
 /// `owner/repo` of a GitHub remote URL.
@@ -140,12 +74,50 @@ pub(super) fn repo_of(url: &str) -> Option<String> {
     )
 }
 
+/// Which members to work on, as given: names of members and groups.
+#[derive(Debug, Default, Clone, clap::Args)]
+pub struct Select {
+    /// Start at this member (the ones before are taken as done).
+    #[arg(long, value_name = "MEMBER")]
+    pub from: Option<String>,
+    /// Only these members (or groups).
+    #[arg(long, value_name = "MEMBER", num_args = 1..)]
+    pub only: Vec<String>,
+    /// Leave these members (or groups) out.
+    #[arg(long, value_name = "MEMBER", num_args = 1..)]
+    pub skip: Vec<String>,
+    /// Only re-pin these members (or groups): commit, push, release none of them.
+    #[arg(long, value_name = "MEMBER", num_args = 1..)]
+    pub pin_only: Vec<String>,
+}
+
+/// A train: its file, its members, and which of them to work on. Members are
+/// named by their index.
+pub struct Train {
+    pub(super) file: PathBuf,
+    pub(super) members: Vec<Member>,
+    /// All of them, upstreams first.
+    pub(super) order: Vec<usize>,
+    pub(super) picked: Vec<usize>,
+    pub(super) pin_only: Vec<usize>,
+}
+
+impl Train {
+    pub fn load(file: &Path, sel: &Select) -> Result<Train> {
+        let (members, groups) = load_all(file)?;
+        let picked = select(&members, &groups, file, sel.from.as_deref(), &sel.only, &sel.skip)?;
+        let names = expand(&sel.pin_only, &members, &groups, file)?;
+        let pin_only = (0..members.len()).filter(|&i| names.contains(&members[i].name)).collect();
+        Ok(Train { file: file.to_path_buf(), order: order(&members)?, picked, pin_only, members })
+    }
+
+    pub(super) fn print_file(&self) {
+        println!("Train: {}", self.file.display());
+    }
+}
+
 /// The members and the groups (each checked to name members only).
 pub(super) type Groups = BTreeMap<String, Vec<String>>;
-
-pub(super) fn load(file: &Path) -> Result<Vec<Member>> {
-    Ok(load_all(file)?.0)
-}
 
 pub(super) fn load_all(file: &Path) -> Result<(Vec<Member>, Groups)> {
     let text =

@@ -1,9 +1,10 @@
 //! `release` — config-driven release tool. See README.md.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Parser, Subcommand};
+use releaseit::git::Strictness;
 use releaseit::{appstore, config, ctx, modes, pins, sh, train, ui, version};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Release cycle:
 ///   release              pre-release "vX.Y.Z-pre" (repeatable; CHANGELOG stays open)
@@ -14,9 +15,9 @@ use std::path::PathBuf;
 ///   release --attach RUN finish the pre-release with CI run RUN, started earlier
 ///   release pins         the releases this project pins, against their upstreams
 ///   release pin NAME     re-pin NAME to its upstream's newest release (or TAG)
-///   release train        several projects in the order of their pins (release-train.yaml)
-///   release train run --pre  … pre-released only, each pinned to its upstreams' pre-releases
-///   release train local  … built from their checkouts (--check: clean, --strict: and pushed)
+///   release train        several projects in the order of their pins (release-train.yaml):
+///                        pre-releases; --rc, --release, --next and --local as for one
+///   release train status how each of them stands
 #[derive(Parser)]
 #[command(name = "release", disable_version_flag = true, verbatim_doc_comment)]
 #[command(group(ArgGroup::new("mode").args(["rc", "reopen", "release", "next", "build_only", "attach"])))]
@@ -53,9 +54,28 @@ struct Cli {
     /// With --next: the version to start instead of the configured bump.
     #[arg(long, value_name = "X.Y.Z", requires = "next")]
     version: Option<String>,
+    /// With --rc: the pins may name pre-releases. For `release train --rc`.
+    #[arg(long, hide = true, requires = "rc")]
+    pre_pins: bool,
+    /// With --local: first require a checkout without uncommitted changes.
+    #[arg(long, global = true, conflicts_with = "strict")]
+    check: bool,
+    /// With --local: first require a clean and pushed checkout.
+    #[arg(long, global = true)]
+    strict: bool,
 
     #[command(subcommand)]
     cmd: Option<Cmd>,
+}
+
+impl Cli {
+    fn check_level(&self) -> Strictness {
+        match (self.strict, self.check) {
+            (true, _) => Strictness::Pushed,
+            (_, true) => Strictness::Clean,
+            _ => Strictness::None,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -76,56 +96,54 @@ enum Cmd {
         name: String,
         tag: Option<String>,
     },
-    /// Release the projects of a release-train.yaml in the order of their pins.
+    /// The projects of a release-train.yaml in the order of their pins; without
+    /// an option: pre-releases.
     Train {
         #[command(subcommand)]
-        action: TrainAction,
+        action: Option<TrainAction>,
+        #[command(flatten)]
+        mode: TrainMode,
+        #[command(flatten)]
+        select: train::Select,
         /// The train file (default: release-train.yaml in the current directory).
         #[arg(long, short = 'f', global = true, value_name = "FILE")]
         file: Option<PathBuf>,
     },
 }
 
+/// What the train does, as for a single product.
+#[derive(clap::Args)]
+#[group(multiple = false)]
+struct TrainMode {
+    /// Release candidates, each pinned to its upstreams' candidates.
+    #[arg(long)]
+    rc: bool,
+    /// Release the candidates, each pinned to its upstreams' releases.
+    #[arg(long)]
+    release: bool,
+    /// Start the next version of every released member.
+    #[arg(long)]
+    next: bool,
+    /// Build the members from their checkouts: no git, no GitHub.
+    #[arg(long)]
+    local: bool,
+}
+
 #[derive(Subcommand)]
 enum TrainAction {
-    /// What each member would do; runs nothing.
+    /// How each member stands, and its pins; changes nothing.
     Status,
-    /// Re-pin, release candidate and release, member by member, asking before each.
+    /// Gone.
+    #[command(hide = true)]
     Run {
-        /// Pre-releases only: a plain `release` per member, each pinned to its
-        /// upstreams' `-pre` tags; no release candidate, no release.
-        #[arg(long)]
-        pre: bool,
-        /// Start at this member (the ones before are taken as done).
-        #[arg(long, value_name = "MEMBER")]
-        from: Option<String>,
-        /// Only these members (or groups).
-        #[arg(long, value_name = "MEMBER", num_args = 1..)]
-        only: Vec<String>,
-        /// Leave these members (or groups) out.
-        #[arg(long, value_name = "MEMBER", num_args = 1..)]
-        skip: Vec<String>,
-        /// Only re-pin these members (or groups): commit, push, release none of them.
-        #[arg(long, value_name = "MEMBER", num_args = 1..)]
-        pin_only: Vec<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
     },
-    /// Build the members from their checkouts, upstreams first: no git, no GitHub.
+    /// Gone.
+    #[command(hide = true)]
     Local {
-        /// First require every member to have no uncommitted changes.
-        #[arg(long, conflicts_with = "strict")]
-        check: bool,
-        /// First require every member to be clean and pushed (what `run` checks).
-        #[arg(long)]
-        strict: bool,
-        /// Start at this member.
-        #[arg(long, value_name = "MEMBER")]
-        from: Option<String>,
-        /// Only these members (or groups).
-        #[arg(long, value_name = "MEMBER", num_args = 1..)]
-        only: Vec<String>,
-        /// Leave these members (or groups) out.
-        #[arg(long, value_name = "MEMBER", num_args = 1..)]
-        skip: Vec<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
     },
 }
 
@@ -136,39 +154,64 @@ fn main() {
     }
 }
 
+fn run_train(
+    ui: &ui::Ui,
+    action: Option<&TrainAction>,
+    mode: &TrainMode,
+    level: Strictness,
+    select: &train::Select,
+    file: &Path,
+) -> Result<()> {
+    let optioned = mode.rc || mode.release || mode.next || mode.local;
+    match action {
+        Some(TrainAction::Run { rest }) if rest.iter().any(|a| a == "--pre") => {
+            bail!("`release train run --pre` is now `release train`")
+        }
+        Some(TrainAction::Run { .. }) => bail!(
+            "`release train run` is gone: `release train --rc` makes the release candidates, \
+             `release train --release` releases them (`release train` alone: pre-releases)"
+        ),
+        Some(TrainAction::Local { .. }) => bail!("`release train local` is now `release train --local`"),
+        Some(TrainAction::Status) => {
+            anyhow::ensure!(!optioned, "release train status takes no mode option");
+            return train::status(&train::Train::load(file, select)?);
+        }
+        None => {}
+    }
+    anyhow::ensure!(level == Strictness::None || mode.local, "--check and --strict go with --local");
+    anyhow::ensure!(select.pin_only.is_empty() || !(mode.next || mode.local), "--pin-only goes with a pre-release, --rc or --release");
+    let train = train::Train::load(file, select)?;
+    if mode.local {
+        train::local(&train, ui, level)
+    } else if mode.next {
+        train::next(&train, ui)
+    } else if mode.release {
+        train::run(&train, ui, train::Mode::Release)
+    } else if mode.rc {
+        train::run(&train, ui, train::Mode::Rc)
+    } else {
+        train::run(&train, ui, train::Mode::Pre)
+    }
+}
+
 fn real_main() -> Result<()> {
     let cli = Cli::parse();
+    let mode_flags = cli.rc || cli.reopen || cli.release || cli.next || cli.build_only || cli.attach.is_some();
     // The train is several projects: no release.yaml of its own.
-    if let Some(Cmd::Train { action, file }) = &cli.cmd {
+    if let Some(Cmd::Train { action, mode, select, file }) = &cli.cmd {
+        anyhow::ensure!(!mode_flags, "put the train's options after the subcommand: release train --rc");
         if let Some(d) = &cli.dir {
             std::env::set_current_dir(d)?;
         }
         let file = file.clone().unwrap_or_else(|| PathBuf::from(train::FILE_NAME));
         let ui = ui::Ui { dry_run: cli.dry_run, yes: cli.yes };
-        return match action {
-            TrainAction::Status => train::status(&file),
-            TrainAction::Run { pre, from, only, skip, pin_only } => {
-                train::run(&file, &ui, *pre, from.as_deref(), only, skip, pin_only)
-            }
-            TrainAction::Local { check, strict, from, only, skip } => {
-                use releaseit::git::Strictness;
-                let level = if *strict {
-                    Strictness::Pushed
-                } else if *check {
-                    Strictness::Clean
-                } else {
-                    Strictness::None
-                };
-                train::local(&file, &ui, level, from.as_deref(), only, skip)
-            }
-        };
+        return run_train(&ui, action.as_ref(), mode, cli.check_level(), select, &file);
     }
     let root = sh::enter_repo_root(cli.dir.as_deref())?;
     let cfg = config::Config::load(&root)?;
     let version = version::VersionFile::new(&cfg.version)?.read(&root)?;
     let ctx = ctx::Ctx::new(cfg, root, version, ui::Ui { dry_run: cli.dry_run, yes: cli.yes });
 
-    let mode_flags = cli.rc || cli.reopen || cli.release || cli.next || cli.build_only || cli.attach.is_some();
     match cli.cmd {
         Some(Cmd::Ios { build_only, release }) => {
             anyhow::ensure!(!mode_flags, "put ios options after the subcommand: release ios --release");
@@ -200,6 +243,6 @@ fn real_main() -> Result<()> {
     } else if cli.build_only {
         modes::build_only(&ctx)
     } else {
-        modes::pre::run(&ctx, cli.rc)
+        modes::pre::run(&ctx, cli.rc, cli.pre_pins)
     }
 }

@@ -1,62 +1,71 @@
-//! `release train status` and `release train run`.
+//! `release train` (pre-releases, candidates, releases), `--next` and `status`.
 
-use super::file::{Member, expand, load, load_all, order, select, upstream_of};
-use crate::config::PinCfg;
-use crate::git::{self, Strictness};
-use crate::pins;
-use crate::sh;
+use super::facts::{self, Facts};
+use super::file::{Member, Train};
+use super::plan::{self, Action, Mode, Plan, Selection, Step};
+use crate::state::{Phase, Pre};
 use crate::ui::Ui;
+use crate::{gh, git, pins, sh};
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeMap;
-use std::path::Path;
 
 /// `release train status`.
-pub fn status(file: &Path) -> Result<()> {
-    let members = load(file)?;
-    for i in order(&members)? {
-        let m = &members[i];
+pub fn status(train: &Train) -> Result<()> {
+    train.print_file();
+    let facts = facts::collect(&train.members)?;
+    let pins = std::thread::scope(|s| {
+        let threads: Vec<Vec<_>> = train
+            .members
+            .iter()
+            .map(|m| m.pins.iter().map(|p| s.spawn(|| pins::status(&m.root, p))).collect())
+            .collect();
+        let join = |list: Vec<std::thread::ScopedJoinHandle<_>>| {
+            list.into_iter().map(|t| t.join().expect("reading a pin")).collect::<Result<Vec<_>>>()
+        };
+        threads.into_iter().map(join).collect::<Result<Vec<_>>>()
+    })?;
+    for &i in &train.order {
+        let (m, f) = (&train.members[i], &facts[i]);
         println!("{}  ({})", m.name, m.root.display());
-        if let Some(v) = m.version()? {
-            let tags = m.remote_tags()?;
-            let tag = m.tag(&v);
-            let last = m.last_final(&tags);
-            let since = m.commits_since(last.as_deref())?;
-            if tags.contains(&tag) {
-                println!("  {v}: released ({tag}); {since} commit(s) since");
-            } else {
-                println!(
-                    "  {v}: not released{}; {since} commit(s) since {}",
-                    if tags.contains(&format!("{tag}-pre")) {
-                        " (pre-release exists)"
-                    } else {
-                        ""
-                    },
-                    last.as_deref().unwrap_or("the start")
-                );
-            }
-        } else {
-            println!("  no release of its own");
-        }
-        for p in &m.pins {
-            let s = pins::status(&m.root, p)?;
+        println!("  {}", describe(f));
+        for (p, s) in m.pins.iter().zip(&pins[i]) {
             let flags = s.flags(&p.tag_prefix);
-            let up = upstream_of(&members, p).map_or("outside the train".to_string(), |u| {
-                format!("member {}", members[u].name)
-            });
+            let up = super::file::upstream_of(&train.members, p)
+                .map_or("outside the train".to_string(), |u| format!("member {}", train.members[u].name));
             println!(
                 "  pin {:<10} {:<24} latest {:<24} {}  ({up})",
                 p.name,
                 s.pinned,
                 s.upstream.final_tag.as_deref().unwrap_or("-"),
-                if flags.is_empty() {
-                    "ok".to_string()
-                } else {
-                    flags.join(" ")
-                }
+                if flags.is_empty() { "ok".to_string() } else { flags.join(" ") }
             );
         }
     }
     Ok(())
+}
+
+/// One line on the state of a member's version.
+fn describe(f: &Facts) -> String {
+    let Some(v) = &f.version else {
+        return "no release of its own".into();
+    };
+    let state = match v.phase {
+        Phase::Released if v.late.is_empty() => format!("released ({})", v.tag),
+        Phase::Released => format!("released ({}); {} file(s) changed since, in no version yet", v.tag, v.late.len()),
+        Phase::Promoting => format!("its release was interrupted ({} is there)", v.tag),
+        Phase::Empty if v.commits > 0 => format!("not released, no release notes yet; {} commit(s) since the last release", v.commits),
+        Phase::Empty => "not released, nothing in it yet".into(),
+        Phase::Open => {
+            let what = if v.dated { "release candidate" } else { "pre-release" };
+            let pre = match v.pre {
+                Pre::None => format!("no {what}"),
+                Pre::Finished(_) => format!("{what} is current"),
+                Pre::Unfinished(_) => format!("{what} is not finished"),
+                Pre::Outdated(_) => format!("changed since its {what}"),
+            };
+            format!("not released; {pre}")
+        }
+    };
+    format!("{}: {state}", v.version)
 }
 
 /// Run this binary on a member: `release -C <root> <args>`.
@@ -67,73 +76,194 @@ fn release(m: &Member, args: &[&str], ui: &Ui) -> Result<()> {
         all.push("-y");
     }
     all.extend_from_slice(args);
-    sh::run(sh::path_str(&exe)?, &all)
-        .with_context(|| format!("member {}: `release {}` failed", m.name, args.join(" ")))
+    sh::run(sh::path_str(&exe)?, &all).with_context(|| format!("member {}: `release {}` failed", m.name, args.join(" ")))
 }
 
-/// `--pin-only`: the member's re-pins, committed and pushed on the branch it
-/// is on; no release. Not on a released dev branch: that version is closed.
-fn pin_member(m: &Member, repins: &[(&PinCfg, String)], ui: &Ui) -> Result<()> {
-    if repins.is_empty() {
-        println!("{}: nothing to pin (pin only)", m.name);
-        return Ok(());
-    }
-    let plan: Vec<String> = repins.iter().map(|(p, t)| format!("pin {} to {t}", p.name)).collect();
-    println!("{}: {} (pin only: no release)", m.name, plan.join("; "));
-    let Some(cfg) = &m.cfg else {
-        println!("{}: not changed by the train; by hand, in {}:", m.name, m.root.display());
-        for (p, t) in repins {
-            println!("  {}", p.update.replace("{tag}", t));
-        }
-        return Ok(());
-    };
-    if cfg.branching == crate::config::Branching::Dev
-        && let Some(v) = m.version()?
-        && m.remote_tags()?.contains(&m.tag(&v))
-    {
-        bail!("member {}: {v} is released; start its next version (release --next) before pinning it", m.name);
+/// `release train`, `--rc` and `--release`: plan, refuse or ask, carry out.
+pub fn run(train: &Train, ui: &Ui, mode: Mode) -> Result<()> {
+    gh::require_login()?;
+    train.print_file();
+    let facts = facts::collect(&train.members)?;
+    let plan = plan::plan(&facts, mode, &Selection { order: &train.order, picked: &train.picked, pin_only: &train.pin_only });
+    print_plan(&facts, &plan, mode);
+    if !plan.problems.is_empty() {
+        let list: Vec<String> = plan.problems.iter().map(|p| format!("  {p}")).collect();
+        bail!("the train does not start; nothing was changed:\n{}", list.join("\n"));
     }
     if ui.dry_run {
+        println!("\n[dry-run] nothing was changed.");
         return Ok(());
     }
-    if !ui.confirm(&format!("Pin {}?", m.name))? {
-        bail!("stopped before {}; `release train run --from {}` continues there", m.name, m.name);
+    let again = format!("`release train{}` again goes on from there", mode.args());
+    for s in &plan.steps {
+        let m = &train.members[s.member];
+        if s.action == Action::Tell {
+            tell(m, s);
+            continue;
+        }
+        println!("\n=== {} ===", m.name);
+        if !ui.confirm(&format!("{}?", step(&facts, s, mode)))? {
+            bail!("stopped before {}; {again}", m.name);
+        }
+        carry_out(m, s, ui).with_context(|| format!("the train stopped at {}; once that is solved, {again}", m.name))?;
     }
-    for (p, t) in repins {
-        release(m, &["pin", &p.name, t], ui)?;
+    println!("\nTrain done. {}", summary(&facts, &plan, mode));
+    if mode == Mode::Release {
+        offer_next(train, &plan, ui)?;
     }
     Ok(())
 }
 
-/// Stop for release notes the member's version lacks: under `--yes` the
-/// train ends here; otherwise it waits for them to be written and pushed.
-fn wait_for_notes(m: &Member, ui: &Ui) -> Result<()> {
-    let v = m.version()?.unwrap_or_default();
-    let file = m.cfg.as_ref().map(|c| m.root.join(&c.changelog.file)).unwrap_or_default();
-    let resume = format!("`release train run --from {}` continues there", m.name);
-    loop {
-        if !m.notes()?.is_empty() {
-            return Ok(());
+fn carry_out(m: &Member, s: &Step, ui: &Ui) -> Result<()> {
+    for (k, tag) in &s.pins {
+        release(m, &["pin", &m.pins[*k].name, tag], ui)?;
+    }
+    match s.action {
+        Action::PreRelease => release(m, &[], ui),
+        // Its pins name the upstreams' candidates, which only the train may do.
+        Action::Candidate => release(m, &["--rc", "--pre-pins"], ui),
+        Action::Release => {
+            // Builds only if the pins, its own or a shared library's, changed it.
+            release(m, &["--rc"], ui)?;
+            release(m, &["--release"], ui)
         }
-        let ask = format!(
-            "{}: {v} has no release notes. Say what its re-pins fix in the '## [{v}]' entry of {}, commit and push.",
-            m.name,
-            file.display()
-        );
-        if ui.yes {
-            bail!("{ask}
-Then {resume}.");
-        }
-        println!("{ask}");
-        if !ui.confirm("Written and pushed?")? {
-            bail!("stopped for {}'s release notes; {resume}", m.name);
+        Action::FinishRelease => release(m, &["--release"], ui),
+        Action::Pin | Action::Tell => Ok(()),
+    }
+}
+
+/// A member without a release of its own (a website) publishes by its own
+/// procedure: the train names its re-pins, never runs them.
+fn tell(m: &Member, s: &Step) {
+    println!("\n{}: not changed by the train; by hand, in {}:", m.name, m.root.display());
+    for (k, t) in &s.pins {
+        println!("  {}", m.pins[*k].update.replace("{tag}", t));
+    }
+}
+
+/// "sde: pin cuasm to v1.1.0-pre; release candidate v1.1.0-pre".
+fn step(facts: &[Facts], s: &Step, mode: Mode) -> String {
+    let f = &facts[s.member];
+    let mut parts: Vec<String> = s.pins.iter().map(|(k, t)| format!("pin {} to {t}", f.pins[*k].name)).collect();
+    let tag = s.tag.as_deref().unwrap_or_default();
+    parts.push(match s.action {
+        Action::PreRelease => format!("pre-release {tag}"),
+        Action::Candidate => format!("release candidate {tag}"),
+        Action::Release if s.pins.is_empty() => format!("release {tag}"),
+        Action::Release => format!("build the candidate again; release {tag}"),
+        Action::FinishRelease => format!("finish the interrupted release {tag}"),
+        Action::Pin => "no release (pin only)".into(),
+        Action::Tell => format!("no release of its own: by hand after this{}", mode.args()),
+    });
+    format!("{}: {}", f.name, parts.join("; "))
+}
+
+fn print_plan(facts: &[Facts], plan: &Plan, mode: Mode) {
+    println!("Plan:");
+    for s in &plan.steps {
+        println!("  {}", step(facts, s, mode));
+    }
+    for (i, why) in &plan.skipped {
+        println!("  {}: nothing to do ({why})", facts[*i].name);
+    }
+    for w in &plan.warnings {
+        println!("Warning: {w}");
+    }
+}
+
+/// "Released: cuasm v1.1.0, sde v1.1.0. Skipped: sdk (released, nothing new)."
+fn summary(facts: &[Facts], plan: &Plan, mode: Mode) -> String {
+    let done = |pin: bool| -> Vec<String> {
+        plan.steps
+            .iter()
+            .filter(|s| s.action != Action::Tell && (s.action == Action::Pin) == pin)
+            .map(|s| format!("{} {}", facts[s.member].name, s.tag.as_deref().unwrap_or_default()).trim_end().to_string())
+            .collect()
+    };
+    let what = match mode {
+        Mode::Pre => "Pre-released",
+        Mode::Rc => "Release candidates",
+        Mode::Release => "Released",
+    };
+    let cut = done(false);
+    let mut out = format!("{what}: {}.", if cut.is_empty() { "nothing".to_string() } else { cut.join(", ") });
+    if !done(true).is_empty() {
+        out.push_str(&format!(" Only pinned: {}.", done(true).join(", ")));
+    }
+    let skipped: Vec<String> = plan.skipped.iter().map(|(i, why)| format!("{} ({why})", facts[*i].name)).collect();
+    if !skipped.is_empty() {
+        out.push_str(&format!(" Skipped: {}.", skipped.join(", ")));
+    }
+    out
+}
+
+/// After the releases: their next versions, if that is wanted now. `--yes`
+/// answers the releases' questions, not this one.
+fn offer_next(train: &Train, plan: &Plan, ui: &Ui) -> Result<()> {
+    let done: Vec<&Member> = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s.action, Action::Release | Action::FinishRelease))
+        .map(|s| &train.members[s.member])
+        .collect();
+    if done.is_empty() {
+        return Ok(());
+    }
+    if ui.yes {
+        println!("Their next versions are not started under --yes:  release train --next");
+        return Ok(());
+    }
+    let names: Vec<&str> = done.iter().map(|m| m.name.as_str()).collect();
+    if ui.confirm(&format!("Start the next version of {} (release train --next)?", names.join(", ")))? {
+        for m in done {
+            release(m, &["--next"], ui)?;
         }
     }
+    Ok(())
+}
+
+/// `release train --next`: the next version of every released member.
+pub fn next(train: &Train, ui: &Ui) -> Result<()> {
+    gh::require_login()?;
+    train.print_file();
+    let facts = facts::collect(&train.members)?;
+    let mut start = Vec::new();
+    for &i in &train.picked {
+        match facts[i].version.as_ref().map(|v| v.phase) {
+            Some(Phase::Released) => start.push(i),
+            _ => println!("  {}: nothing to do ({})", facts[i].name, describe(&facts[i])),
+        }
+    }
+    let names: Vec<&str> = start.iter().map(|&i| facts[i].name.as_str()).collect();
+    if names.is_empty() {
+        println!("No member is released: no next version to start.");
+        return Ok(());
+    }
+    println!("Next version: {}", names.join(", "));
+    let problems: Vec<String> = start
+        .iter()
+        .filter_map(|&i| Some((i, facts[i].version.as_ref()?)))
+        .flat_map(|(i, v)| v.problems.iter().map(move |p| (i, p)))
+        .map(|(i, p)| format!("  {}: {p}", facts[i].name))
+        .collect();
+    if !problems.is_empty() {
+        bail!("no next version was started:\n{}", problems.join("\n"));
+    }
+    if ui.dry_run {
+        println!("[dry-run] nothing was changed.");
+        return Ok(());
+    }
+    ui.require_confirm("Start them?")?;
+    for &i in &start {
+        println!("\n=== {} ===", facts[i].name);
+        release(&train.members[i], &["--next"], ui)?;
+    }
+    Ok(())
 }
 
 /// Every problem that keeps the members `picked` from `level`, as one error
 /// listing them all. Products in one repository are checked once.
-pub(super) fn check_members(members: &[Member], picked: &[usize], level: Strictness, what: &str) -> Result<()> {
+pub(super) fn check_members(members: &[Member], picked: &[usize], level: git::Strictness, what: &str) -> Result<()> {
     let mut seen: Vec<String> = Vec::new();
     let mut problems = Vec::new();
     for &i in picked {
@@ -143,274 +273,12 @@ pub(super) fn check_members(members: &[Member], picked: &[usize], level: Strictn
             continue;
         }
         seen.push(top.clone());
-        for p in git::checkout_problems(Path::new(&top), level)? {
+        for p in git::checkout_problems(std::path::Path::new(&top), level)? {
             problems.push(format!("  {}: {p}", m.name));
         }
     }
     if !problems.is_empty() {
         bail!("{what}:\n{}", problems.join("\n"));
-    }
-    Ok(())
-}
-
-/// The tag a pin to the member `u` is to name. `cut`: what the run released
-/// (or pre-released) so far. With `pre`, an upstream whose version is not
-/// released but has a pre-release (cut before, e.g. ahead of `--from`) is
-/// pinned at that `-pre`. Otherwise its newest final release; the normal run
-/// refuses to go back from a pin to a `-pre` that has no release to that
-/// older release.
-fn target(
-    members: &[Member],
-    m: &Member,
-    p: &PinCfg,
-    u: usize,
-    cut: &BTreeMap<usize, String>,
-    pre: bool,
-) -> Result<Option<String>> {
-    if let Some(t) = cut.get(&u) {
-        return Ok(Some(t.clone()));
-    }
-    let up = &members[u];
-    if pre
-        && let Some(v) = up.version()?
-        && !up.remote_tags()?.contains(&up.tag(&v))
-        && up.pre_commit(&v)?.is_some()
-    {
-        return Ok(Some(format!("{}-pre", up.tag(&v))));
-    }
-    let fin = pins::upstream(p)?.final_tag;
-    if !pre {
-        let have = pins::pinned(&m.root, p)?;
-        let have_v = pins::version_of(&have, &p.tag_prefix);
-        let fin_v = fin.as_deref().and_then(|f| pins::version_of(f, &p.tag_prefix));
-        if pins::is_pre(&have) && have_v.is_some() && (fin_v.is_none() || fin_v < have_v) {
-            bail!(
-                "member {}: pin {} is on {have}, which has no release; release {} in the train first",
-                m.name,
-                p.name,
-                up.name
-            );
-        }
-    }
-    Ok(fin)
-}
-
-/// `release train run`; with `pre`, pre-releases only (`release train run --pre`).
-pub fn run(
-    file: &Path,
-    ui: &Ui,
-    pre: bool,
-    from: Option<&str>,
-    only: &[String],
-    skip: &[String],
-    pin_only: &[String],
-) -> Result<()> {
-    let (members, groups) = load_all(file)?;
-    let picked = select(&members, &groups, file, from, only, skip)?;
-    let only = &expand(only, &members, &groups, file)?;
-    let skip = &expand(skip, &members, &groups, file)?;
-    let pin_only = &expand(pin_only, &members, &groups, file)?;
-    // Pre-flight: what the train may commit, push or release is clean and
-    // pushed, before it changes anything.
-    let releasing: Vec<usize> = picked.iter().copied().filter(|&i| members[i].cfg.is_some()).collect();
-    check_members(&members, &releasing, Strictness::Pushed, "the train does not start; not clean and pushed")?;
-    let ordered = order(&members)?;
-    let start = from.map_or(0, |f| {
-        ordered
-            .iter()
-            .position(|&i| members[i].name == f)
-            .unwrap_or(0)
-    });
-    // The tag each member released (with `pre`: pre-released) in this run
-    // (under --dry-run: would release).
-    let mut released: BTreeMap<usize, String> = BTreeMap::new();
-    // Under --dry-run, the members that would be cut: their tags do not move yet.
-    let mut dry_cut: Vec<usize> = Vec::new();
-    let mut next_candidates = Vec::new();
-    for &i in &ordered[start..] {
-        let m = &members[i];
-        if (!only.is_empty() && !only.contains(&m.name)) || skip.contains(&m.name) {
-            println!("— {}: left out", m.name);
-            continue;
-        }
-        if pre && m.cfg.is_none() {
-            // It publishes by its own procedure (a website): never onto pre-releases.
-            println!("— {}: no release of its own, left out of a pre-release train", m.name);
-            continue;
-        }
-        println!("\n=== {} ===", m.name);
-        // What to pin: the upstreams in the train, at their newest release
-        // (with `pre`: pre-release). A `-pre` moves when it is re-cut: the pin
-        // must name its commit of now, not only its name.
-        let mut repins = Vec::new();
-        for p in &m.pins {
-            let Some(u) = upstream_of(&members, p) else {
-                continue;
-            };
-            if let Some(t) = target(&members, m, p, u, &released, pre)? {
-                let stale = if pre && pins::is_pre(&t) {
-                    dry_cut.contains(&u) || !pins::is_current(&m.root, p, &t)?
-                } else {
-                    pins::pinned(&m.root, p)? != t
-                };
-                if stale {
-                    repins.push((p, t));
-                }
-            }
-        }
-        if pin_only.contains(&m.name) {
-            pin_member(m, &repins, ui)?;
-            continue;
-        }
-        let version = m.version()?;
-        let tags = if m.cfg.is_some() {
-            m.remote_tags()?
-        } else {
-            Vec::new()
-        };
-        let is_released = version.as_ref().is_some_and(|v| tags.contains(&m.tag(v)));
-        // Unreleased, but nothing in it since the last release: an empty
-        // version `--next` opened (a -pre of it does not count as work).
-        let has_work =
-            m.cfg.is_some() && !is_released && m.commits_since(m.last_final(&tags).as_deref())? > 0;
-        // Released, but what its pins write changed since: another member
-        // re-pinned a library they share (vendored beside both products).
-        let repinned_by_another = match (&version, is_released) {
-            (Some(v), true) => m.pins_changed_since(&m.tag(v))?,
-            _ => false,
-        };
-        // With `pre`: already pre-released as it is (a run that stopped later).
-        let pre_current = pre
-            && repins.is_empty()
-            && !is_released
-            && match &version {
-                Some(v) => m.pre_at_head(v)?,
-                None => false,
-            };
-        if pre_current {
-            let tag = format!("{}-pre", m.tag(version.as_deref().unwrap_or_default()));
-            println!("{}: nothing to do (pre-released at HEAD as {tag})", m.name);
-            released.insert(i, tag);
-            continue;
-        }
-        if repins.is_empty() && !has_work && !repinned_by_another {
-            let why = if is_released {
-                " (released, its pins current)"
-            } else if m.cfg.is_some() {
-                " (no changes since its last release)"
-            } else {
-                ""
-            };
-            println!("{}: nothing to do{why}", m.name);
-            continue;
-        }
-        let mut plan = Vec::new();
-        if is_released {
-            plan.push("start its next version (release --next)".to_string());
-        }
-        plan.extend(repins.iter().map(|(p, t)| format!("pin {} to {t}", p.name)));
-        if repinned_by_another && repins.is_empty() {
-            plan.push("(its pins changed since its release)".to_string());
-        }
-        if m.cfg.is_some() {
-            plan.push(if pre { "release (pre-release)" } else { "release --rc, then release --release" }.to_string());
-        }
-        println!("{}: {}", m.name, plan.join("; "));
-        // A new version opened for a re-pin has no release notes: what the
-        // re-pin fixes is for a person to write, not the train.
-        let notes_missing = m.cfg.is_some() && (is_released || m.notes()?.is_empty());
-        if notes_missing {
-            println!(
-                "{}: warning: {} has no release notes yet; the train stops for them before `release{}`",
-                m.name,
-                if is_released { "the next version".to_string() } else { version.clone().unwrap_or_default() },
-                if pre { "" } else { " --rc" }
-            );
-        }
-        if m.cfg.is_none() {
-            // Without a release of its own (a website) the member's publishing
-            // is its own procedure: the train names the re-pins, never runs them.
-            println!("{}: not changed by the train; by hand, in {}:", m.name, m.root.display());
-            for (p, t) in &repins {
-                println!("  {}", p.update.replace("{tag}", t));
-            }
-            continue;
-        }
-        if ui.dry_run {
-            if let Some(v) = &version {
-                let tag = if is_released { format!("{}v<next of {v}>", m.tag_prefix) } else { m.tag(v) };
-                released.insert(i, if pre { format!("{tag}-pre") } else { tag });
-                dry_cut.push(i);
-            }
-            continue;
-        }
-        if !ui.confirm(&format!("Go on with {}?", m.name))? {
-            bail!(
-                "stopped before {}; `release train run{} --from {}` continues there",
-                m.name,
-                if pre { " --pre" } else { "" },
-                m.name
-            );
-        }
-        if is_released {
-            release(m, &["--next"], ui)?;
-        }
-        for (p, t) in &repins {
-            release(m, &["pin", &p.name, t], ui)?;
-        }
-        if notes_missing {
-            wait_for_notes(m, ui)?;
-        }
-        let v = m.version()?.unwrap_or_default();
-        if pre {
-            // A re-pin that found its -pre unmoved commits nothing: then a
-            // pre-release at HEAD is still the one to keep.
-            if m.pre_at_head(&v)? {
-                println!("{}: pre-released at HEAD already", m.name);
-            } else {
-                release(m, &[], ui)?;
-            }
-            released.insert(i, format!("{}-pre", m.tag(&v)));
-            continue;
-        }
-        release(m, &["--rc"], ui)?;
-        release(m, &["--release"], ui)?;
-        released.insert(i, m.tag(&v));
-        if m.cfg
-            .as_ref()
-            .is_some_and(|c| c.branching == crate::config::Branching::Dev)
-        {
-            next_candidates.push(i);
-        }
-    }
-    if ui.dry_run {
-        println!("\n[dry-run] nothing was changed.");
-        return Ok(());
-    }
-    let list: Vec<&str> = released.values().map(String::as_str).collect();
-    println!(
-        "\nTrain done. {}: {}",
-        if pre { "Pre-released" } else { "Released" },
-        if list.is_empty() {
-            "nothing".to_string()
-        } else {
-            list.join(", ")
-        }
-    );
-    for i in next_candidates {
-        let m = &members[i];
-        // Starting a new version is its own decision: --yes answers the
-        // releases' questions, not this one.
-        if ui.yes {
-            println!("Not started under --yes: release -C {} --next", m.root.display());
-            continue;
-        }
-        if ui.confirm(&format!(
-            "Start {}'s next version (release --next)?",
-            m.name
-        ))? {
-            release(m, &["--next"], ui)?;
-        }
     }
     Ok(())
 }

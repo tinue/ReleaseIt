@@ -41,6 +41,16 @@ pub fn require() -> Result<()> {
     sh::require_tool("gh", "Install with: brew install gh  (then: gh auth login)")
 }
 
+/// `gh` is there and logged in.
+pub fn require_login() -> Result<()> {
+    require()?;
+    let (ok, _, err) = sh::output_in(Path::new("."), "gh", &["auth", "status"])?;
+    if !ok {
+        bail!("gh is not logged in (gh auth login): {}", err.trim());
+    }
+    Ok(())
+}
+
 /// The release for `tag` of the repository here, or `None` if there is none.
 pub fn view(tag: &str) -> Result<Option<Release>> {
     view_in(Path::new("."), tag)

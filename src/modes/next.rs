@@ -46,6 +46,7 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
         bail!("branch '{branch}' already exists on origin.");
     }
 
+    let left_behind = left_behind(ctx)?;
     let _stash = StashGuard::acquire(ctx)?;
     git::require_clean_index()?;
     git::checkout_main_ff(ctx)?;
@@ -67,7 +68,24 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
             ctx.cfg.changelog.wip_marker
         );
     }
+    if let Some(range) = left_behind {
+        println!("Warning: commits made after the release are not on {branch}. Bring them over:  git cherry-pick {range}");
+    }
     Ok(())
+}
+
+/// The commits on this branch after the state that was released, which a new
+/// branch cut from main does not have: "<commit>..<branch>".
+fn left_behind(ctx: &Ctx) -> Result<Option<String>> {
+    let branch = git::current_branch()?;
+    if branch == ctx.cfg.main_branch || branch == "HEAD" || !ctx.project().remote_tags()?.contains(&ctx.tag) {
+        return Ok(None);
+    }
+    ctx.project().fetch_tag(&ctx.tag)?;
+    let released = sh::capture("git", &["rev-parse", &format!("{}^{{tree}}", ctx.tag)])?;
+    let log = sh::capture("git", &["log", "--first-parent", "-n", "500", "--format=%H %T"])?;
+    let base = log.lines().filter_map(|l| l.split_once(' ')).position(|(_, t)| t == released);
+    Ok(base.filter(|n| *n > 0).and_then(|n| log.lines().nth(n)).map(|l| format!("{}..{branch}", git::short(l))))
 }
 
 /// Whether the current version is released, so that a next one can start;

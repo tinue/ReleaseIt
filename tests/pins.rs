@@ -13,6 +13,7 @@ const FAKE_GH: &str = r#"#!/bin/bash
 # answers `release list -R owner/repo`. Log: $GH_STATE/log.
 echo "$*" >> "$GH_STATE/log"
 case "$1 $2" in
+  "auth status") ! [ -e "$GH_STATE/no-login" ] ;;
   "release view")
     f="$GH_STATE/$3.json"; [ -f "$f" ] || { echo "release not found" >&2; exit 1; }
     b=$(grep -o '<!-- releaseit: [^>]*-->' "$GH_STATE/$3.body" 2>/dev/null); sed "s#}\$#,\"body\":\"$b\"}#" "$f" ;;
@@ -120,12 +121,6 @@ impl World {
             format!("[{}]", items.join(",")),
         )
         .unwrap();
-    }
-
-    /// GitHub has the final release of `tag`.
-    fn released(&self, tag: &str) {
-        let json = format!("{{\"isPrerelease\":false,\"isDraft\":false,\"assets\":[],\"url\":\"https://x/{tag}\"}}");
-        fs::write(self.gh.state.join(format!("{tag}.json")), json).unwrap();
     }
 
     /// A project `name` (bare origin `<name>-origin.git`, clone `name`) on
@@ -376,48 +371,157 @@ fn two_projects(w: &World) -> (PathBuf, PathBuf) {
     (up, down)
 }
 
+fn has_tag(work: &Path, tag: &str) -> bool {
+    git(work, &["ls-remote", "--tags", "origin"]).lines().any(|l| l.ends_with(&format!("refs/tags/{tag}")))
+}
+
+/// `--rc`, then `--release`: upstreams first, the downstream pinned to the
+/// candidate and then, built again, to the release.
 #[test]
 fn the_train_releases_upstreams_first() {
     let w = World::new();
-    let (up, down) = two_projects(&w);
+    let (up, down) = pre_train(&w);
     // Listed downstream first: the pins decide the order.
     let train = "members:\n  - { name: down, path: down }\n  - { name: up, path: up }\n";
     fs::write(w.path("release-train.yaml"), train).unwrap();
     let base = w.path("");
 
     let status = w.ok(&base, &["train", "status"]);
-    let (u, d) = (
-        status.find("up  (").unwrap(),
-        status.find("down  (").unwrap(),
-    );
-    assert!(u < d, "{status}");
-    assert!(
-        status.contains("0.1.0: not released") && status.contains("(member up)"),
-        "{status}"
-    );
+    assert!(status.find("up  (").unwrap() < status.find("down  (").unwrap(), "{status}");
+    assert!(status.contains("0.1.0: not released; no pre-release") && status.contains("(member up)"), "{status}");
 
-    let dry = w.ok(&base, &["--dry-run", "train", "run"]);
-    assert!(
-        dry.contains("down: pin up to up-v0.1.0; release --rc"),
-        "{dry}"
-    );
+    // No candidates yet: both are named, nothing starts.
+    let err = w.fails(&base, &["--yes", "train", "--release"]);
+    assert!(err.contains("up: 0.1.0 has no release candidate") && err.contains("down: 0.1.0 has no release candidate"), "{err}");
 
-    w.ok(&base, &["--yes", "train", "run"]);
-    assert!(git(&up, &["ls-remote", "--tags", "origin"]).contains("refs/tags/up-v0.1.0"));
-    assert!(
-        fs::read_to_string(down.join("deps.txt"))
-            .unwrap()
-            .starts_with("up=up-v0.1.0\n")
-    );
-    assert!(git(&down, &["ls-remote", "--tags", "origin"]).contains("refs/tags/v0.1.0"));
+    let dry = w.ok(&base, &["--dry-run", "train", "--rc"]);
+    assert!(dry.contains("down: pin up to up-v0.1.0-pre; release candidate v0.1.0-pre"), "{dry}");
+    let out = w.ok(&base, &["--yes", "train", "--rc"]);
+    assert!(out.contains("Release candidates: up up-v0.1.0-pre, down v0.1.0-pre."), "{out}");
+    assert!(!has_tag(&up, "up-v0.1.0") && !has_tag(&down, "v0.1.0"));
+    let again = w.ok(&base, &["--yes", "train", "--rc"]);
+    assert!(again.contains("Skipped: up (release candidate up-v0.1.0-pre is current), down ("), "{again}");
+    // By hand it is not released on a pre-release.
+    assert!(w.fails(&down, &["--yes", "--release"]).contains("pin up is the pre-release"));
+
+    let out = w.ok(&base, &["--yes", "train", "--release"]);
+    assert!(out.contains("Released: up up-v0.1.0, down v0.1.0."), "{out}");
     // --yes starts no next version: it names the command.
-    assert!(git(&up, &["rev-parse", "--abbrev-ref", "HEAD"]) == "dev-0.1.0");
-    // Done: run again and nothing is left.
-    let again = w.ok(&base, &["--yes", "train", "run"]);
-    assert!(
-        again.contains("up: nothing to do") && again.contains("down: nothing to do"),
-        "{again}"
-    );
+    assert!(out.contains("not started under --yes:  release train --next"), "{out}");
+    assert!(has_tag(&up, "up-v0.1.0") && has_tag(&down, "v0.1.0"));
+    let commit = remote_commit(&up, "up-v0.1.0");
+    assert_eq!(fs::read_to_string(down.join("deps.txt")).unwrap(), format!("up=up-v0.1.0\ncommit={commit}\n"));
+    // Done: nothing is left.
+    let again = w.ok(&base, &["--yes", "train", "--release"]);
+    assert!(again.contains("Released: nothing. Skipped: up (released, nothing new), down (released, nothing new)."), "{again}");
+
+    // The next versions, then nothing in them yet.
+    let out = w.ok(&base, &["--yes", "train", "--next"]);
+    assert!(out.contains("Next version: up, down"), "{out}");
+    for dir in [&up, &down] {
+        assert_eq!(git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]), "dev-0.1.1");
+    }
+    assert!(w.ok(&base, &["--yes", "train", "--next"]).contains("No member is released"));
+    let out = w.ok(&base, &["--yes", "train"]);
+    assert!(out.contains("Skipped: up (0.1.1 is empty), down (0.1.1 is empty)"), "{out}");
+}
+
+/// The second member fails; the same command goes on there.
+#[test]
+fn a_train_that_stopped_goes_on() {
+    let w = World::new();
+    let (up, down) = pre_train(&w);
+    let base = w.path("");
+    let fail = w.gh.state.join("fail-v0.1.0-pre");
+    for mode in [&["--yes", "train"][..], &["--yes", "train", "--rc"]] {
+        fs::write(&fail, "").unwrap();
+        // A commit, so that there is something to build each time.
+        git(&down, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        git(&down, &["push", "-q"]);
+        let _ = fs::remove_file(w.gh.state.join("v0.1.0-pre.json"));
+        let err = w.fails(&base, mode);
+        assert!(err.contains("the train stopped at down") && err.contains("again goes on from there"), "{err}");
+        assert!(has_tag(&down, "v0.1.0-pre"), "the tag alone is no proof");
+        fs::remove_file(&fail).unwrap();
+        let out = w.ok(&base, mode);
+        assert!(out.contains(" down v0.1.0-pre.") && out.contains("Skipped: up ("), "{out}");
+    }
+    // `--release`: up is out, down is re-pinned to it and not built.
+    fs::write(w.gh.state.join("fail-edit"), "").unwrap();
+    w.fails(&base, &["--yes", "train", "--release"]);
+    assert!(w.fails(&base, &["--yes", "train"]).contains("up: the release of 0.1.0 was interrupted"));
+    fs::remove_file(w.gh.state.join("fail-edit")).unwrap();
+    w.ok(&base, &["--yes", "train", "--release", "--only", "up"]);
+    assert!(has_tag(&up, "up-v0.1.0") && !has_tag(&down, "v0.1.0"));
+    w.ok(&down, &["--yes", "pin", "up", "up-v0.1.0"]);
+    let out = w.ok(&base, &["--yes", "train", "--release"]);
+    assert!(out.contains("Released: down v0.1.0. Skipped: up (released, nothing new)"), "{out}");
+}
+
+/// A released member below something new is reported, with the steps to take,
+/// and nothing is changed; with them taken the train runs.
+#[test]
+fn a_released_member_needs_a_version_for_a_new_upstream() {
+    let w = World::new();
+    let (up, down) = pre_train(&w);
+    let base = w.path("");
+    w.ok(&base, &["--yes", "train", "--rc"]);
+    w.ok(&base, &["--yes", "train", "--release"]);
+    w.ok(&up, &["--yes", "--next"]);
+    notes(&up, ".", "up: more");
+
+    let err = w.fails(&base, &["--yes", "train"]);
+    assert!(err.contains("the train does not start; nothing was changed"), "{err}");
+    assert!(err.contains("down: up 0.1.1 is in this train, but down has no version to take it"), "{err}");
+    assert!(err.contains("--next\n") && err.contains("- **up 0.1.1**"), "{err}");
+    assert!(!has_tag(&up, "up-v0.1.1-pre"));
+    let out = w.ok(&base, &["--yes", "train", "--skip", "down"]);
+    assert!(out.contains("Warning: down is left out and does not get up 0.1.1"), "{out}");
+
+    w.ok(&down, &["--yes", "--next"]);
+    assert!(w.fails(&base, &["--yes", "train"]).contains("0.1.1 is started, its CHANGELOG entry is empty"));
+    notes(&down, ".", "up 0.1.1");
+    let out = w.ok(&base, &["--yes", "train"]);
+    assert!(out.contains("Pre-released: down v0.1.1-pre. Skipped: up (pre-release up-v0.1.1-pre is current)"), "{out}");
+}
+
+/// Committed after the release, `--next` forgotten: an error, and after
+/// `--next` it says how to bring the commits over.
+#[test]
+fn work_after_a_release_is_not_left_out_silently() {
+    let w = World::new();
+    let (up, _down) = pre_train(&w);
+    let base = w.path("");
+    w.ok(&base, &["--yes", "train", "--rc"]);
+    w.ok(&base, &["--yes", "train", "--release"]);
+    fs::write(up.join("late.txt"), "x").unwrap();
+    git(&up, &["add", "."]);
+    git(&up, &["commit", "-q", "-m", "late"]);
+    git(&up, &["push", "-q"]);
+    let err = w.fails(&base, &["--yes", "train"]);
+    assert!(err.contains("up: 0.1.0 is released, but 1 file(s) changed since"), "{err}");
+    let out = w.ok(&up, &["--yes", "--next"]);
+    let range = out.split("git cherry-pick ").nth(1).expect("cherry-pick").lines().next().unwrap().to_string();
+    git(&up, &["cherry-pick", &range]);
+    assert!(up.join("late.txt").exists());
+    // Another checkout of the old branch is behind.
+    git(&up, &["push", "-q"]);
+    git(&up, &["checkout", "-q", "dev-0.1.0"]);
+    assert!(w.fails(&base, &["--yes", "train"]).contains("but origin has dev-0.1.1 already"));
+}
+
+#[test]
+fn the_old_forms_name_the_new_ones() {
+    let w = World::new();
+    pre_train(&w);
+    let base = w.path("");
+    assert!(w.fails(&base, &["train", "run"]).contains("`release train --rc` makes the release candidates"));
+    assert!(w.fails(&base, &["--yes", "train", "run", "--pre", "--from", "x"]).contains("is now `release train`"));
+    assert!(w.fails(&base, &["train", "local", "--check"]).contains("is now `release train --local`"));
+    // Not a pre-release train.
+    assert!(w.fails(&base, &["--yes", "--rc", "train"]).contains("release train --rc"));
+    assert!(w.fails(&base, &["train", "--rc", "--release"]).contains("cannot be used with"));
+    assert!(w.fails(&base, &["train", "--check"]).contains("go with --local"));
 }
 
 #[test]
@@ -436,7 +540,8 @@ fn a_member_without_releases_is_only_told() {
         w.path("up-origin.git").display()
     );
     fs::write(w.path("release-train.yaml"), train).unwrap();
-    let out = w.ok(&w.path(""), &["--yes", "train", "run"]);
+    assert!(w.ok(&w.path(""), &["--yes", "train", "--rc"]).contains("site (no release of its own)"));
+    let out = w.ok(&w.path(""), &["--yes", "train", "--release"]);
     assert!(out.contains("site: not changed by the train") && out.contains("echo up=up-v0.1.0 > pins.txt"), "{out}");
     assert_eq!(fs::read_to_string(site.join("pins.txt")).unwrap(), "up=up-v0.0.9\n");
 }
@@ -447,14 +552,15 @@ fn pin_only_members_are_pinned_not_released() {
     let (up, down) = two_projects(&w);
     let train = "groups:\n  downstream: [down]\nmembers:\n  - { name: up, path: up }\n  - { name: down, path: down }\n";
     fs::write(w.path("release-train.yaml"), train).unwrap();
-    assert!(w.fails(&w.path(""), &["train", "run", "--pin-only", "dow"]).contains("no member or group `dow`"));
-    let out = w.ok(&w.path(""), &["--yes", "train", "run", "--pin-only", "downstream"]);
-    assert!(out.contains("down: pin up to up-v0.1.0 (pin only: no release)"), "{out}");
-    assert!(git(&up, &["ls-remote", "--tags", "origin"]).contains("refs/tags/up-v0.1.0"));
+    let base = w.path("");
+    assert!(w.fails(&base, &["train", "--pin-only", "dow"]).contains("no member or group `dow`"));
+    w.ok(&base, &["--yes", "train", "--rc", "--only", "up"]);
+    let out = w.ok(&base, &["--yes", "train", "--release", "--pin-only", "downstream"]);
+    assert!(out.contains("down: pin up to up-v0.1.0; no release (pin only)") && out.contains("Only pinned: down."), "{out}");
+    assert!(has_tag(&up, "up-v0.1.0") && !has_tag(&down, "v0.1.0"));
     assert!(fs::read_to_string(down.join("deps.txt")).unwrap().starts_with("up=up-v0.1.0\n"));
     assert_eq!(git(&down, &["log", "-1", "--format=%s", "origin/dev-0.1.0"]), "Pin up to up-v0.1.0");
-    assert!(!git(&down, &["ls-remote", "--tags", "origin"]).contains("refs/tags/v0.1.0"));
-    assert!(w.ok(&w.path(""), &["--yes", "train", "run", "--pin-only", "down"]).contains("down: nothing to pin"));
+    assert!(w.ok(&base, &["--yes", "train", "--release", "--pin-only", "down"]).contains("down: nothing to do (nothing to pin"));
 }
 
 #[test]
@@ -494,6 +600,7 @@ fn vendored_products(w: &World) -> PathBuf {
     git(&work, &["checkout", "-q", "-b", "main"]);
     fs::create_dir_all(work.join("vendor/lib")).unwrap();
     fs::write(work.join("vendor/lib/TAG"), "v1.0.0\n").unwrap();
+    fs::write(work.join("vendor/lib/COMMIT"), "0000\n").unwrap();
     for p in ["a", "b"] {
         let dir = work.join("products").join(p);
         fs::create_dir_all(&dir).unwrap();
@@ -505,8 +612,8 @@ fn vendored_products(w: &World) -> PathBuf {
                 "name: {p}\ntag_prefix: {p}-\nbranching: trunk\nversion: {{ preset: cargo }}\n\
                  changelog: {{ wip_marker: WIP }}\nnext: {{ bump: patch }}\nrelease: {{ latest: false }}\n\
                  pins:\n  - name: lib\n    repo: me/up\n    remote: {}\n\
-                 \x20   read: {{ file: ../../vendor/lib/TAG, regex: '^(\\S+)' }}\n\
-                 \x20   update: echo {{tag}} > ../../vendor/lib/TAG\n    files: [../../vendor/lib/]\n",
+                 \x20   read: {{ file: ../../vendor/lib/TAG, regex: '^(\\S+)', commit: '^(\\S+)', commit_file: ../../vendor/lib/COMMIT }}\n\
+                 \x20   update: echo {{tag}} > ../../vendor/lib/TAG && echo {{commit}} > ../../vendor/lib/COMMIT\n    files: [../../vendor/lib/]\n",
                 up.display()
             ),
         )
@@ -523,65 +630,61 @@ fn vendored_products(w: &World) -> PathBuf {
     work
 }
 
-/// Two trunk products in one repository pin the same vendored library: the
-/// first re-pins it, and the second, already pinned by that, is released too.
-#[test]
-fn products_sharing_a_vendored_pin_are_both_released() {
-    let w = World::new();
-    let work = vendored_products(&w);
-    // Both released once, before the upstream's new release.
-    for p in ["a", "b"] {
-        git(&work, &["tag", &format!("{p}-v0.0.1")]);
-    }
-    git(&work, &["push", "-q", "--tags"]);
-
-    w.ok(&w.path(""), &["--yes", "train", "run"]);
-    assert_eq!(fs::read_to_string(work.join("vendor/lib/TAG")).unwrap(), "v0.1.0\n");
-    let tags = git(&work, &["ls-remote", "--tags", "origin"]);
-    assert!(tags.contains("refs/tags/a-v0.1.0") && tags.contains("refs/tags/b-v0.1.0"), "{tags}");
-}
-
-/// Writes release notes into the product's open 0.1.1 entry, commits, pushes.
-fn write_notes(work: &Path, p: &str) {
-    let f = work.join("products").join(p).join("CHANGELOG.md");
-    let text = fs::read_to_string(&f).unwrap();
-    let text = text.replacen("## [0.1.1] - WIP\n", "## [0.1.1] - WIP\n\n- **Fix** what lib fixed\n", 1);
-    fs::write(&f, text).unwrap();
-    git(work, &["commit", "-q", "-am", &format!("{p}: notes")]);
+/// Writes `text` into the open entry of the product at `work`/`dir`, commits, pushes.
+fn notes(work: &Path, dir: &str, text: &str) {
+    let f = work.join(dir).join("CHANGELOG.md");
+    let old = fs::read_to_string(&f).unwrap();
+    fs::write(&f, old.replacen(" - WIP\n", &format!(" - WIP\n\n- **{text}**\n"), 1)).unwrap();
+    git(work, &["commit", "-q", "-am", text]);
     git(work, &["push", "-q"]);
 }
 
-/// Both products already released: the second one's pin was changed by the
-/// first one's re-pin, and it is released all the same. A version opened only
-/// for a re-pin has no notes: the train stops for them, and goes on after.
+/// Two products on one main pin the same vendored library. Dating and
+/// building the second leaves the first one's candidate current; the first
+/// one's re-pin at the release builds both again.
 #[test]
-fn released_products_sharing_a_vendored_pin_are_both_released() {
+fn products_on_one_main_are_released_together() {
     let w = World::new();
     let work = vendored_products(&w);
-    for p in ["a", "b"] {
-        git(&work, &["tag", &format!("{p}-v0.1.0")]);
-        w.released(&format!("{p}-v0.1.0"));
-    }
-    git(&work, &["push", "-q", "--tags"]);
     let base = w.path("");
+    let out = w.ok(&base, &["--yes", "train", "--rc"]);
+    assert!(out.contains("Release candidates: up v0.1.0-pre, a a-v0.1.0-pre, b b-v0.1.0-pre."), "{out}");
+    assert_ne!(remote_commit(&work, "a-v0.1.0-pre"), remote_commit(&work, "b-v0.1.0-pre"));
+    assert!(w.ok(&base, &["--yes", "train", "--rc"]).contains("Release candidates: nothing."));
 
-    let dry = w.ok(&base, &["--dry-run", "train", "run"]);
-    assert!(dry.contains("a: warning: the next version has no release notes yet"), "{dry}");
-
-    let err = w.fails(&base, &["--yes", "train", "run"]);
-    assert!(err.contains("a: 0.1.1 has no release notes") && err.contains("--from a"), "{err}");
+    let out = w.ok(&base, &["--yes", "train", "--release"]);
+    assert!(out.contains("Released: up v0.1.0, a a-v0.1.0, b b-v0.1.0."), "{out}");
     assert_eq!(fs::read_to_string(work.join("vendor/lib/TAG")).unwrap(), "v0.1.0\n");
-    write_notes(&work, "a");
+    for t in ["a-v0.1.0", "b-v0.1.0"] {
+        assert_eq!(git(&work, &["show", &format!("{}:vendor/lib/TAG", remote_commit(&work, t))]), "v0.1.0");
+    }
+    assert!(w.ok(&base, &["--yes", "train", "--release"]).contains("Released: nothing."));
 
-    let err = w.fails(&base, &["--yes", "train", "run", "--from", "a"]);
-    assert!(err.contains("b: 0.1.1 has no release notes"), "{err}");
-    write_notes(&work, "b");
+    // Work on one product says nothing about the other.
+    w.ok(&base, &["--yes", "train", "--next", "--only", "a"]);
+    notes(&work, "products/a", "only a");
+    let out = w.ok(&base, &["--yes", "train"]);
+    assert!(out.contains("Pre-released: a a-v0.1.1-pre.") && out.contains("b (released, nothing new)"), "{out}");
+}
 
-    w.ok(&base, &["--yes", "train", "run", "--from", "b"]);
-    let tags = git(&work, &["ls-remote", "--tags", "origin"]);
-    assert!(tags.contains("refs/tags/a-v0.1.1") && tags.contains("refs/tags/b-v0.1.1"), "{tags}");
-    let again = w.ok(&base, &["--yes", "train", "run"]);
-    assert!(again.contains("a: nothing to do") && again.contains("b: nothing to do"), "{again}");
+/// Released, and then another product re-pins the library they share: that
+/// one needs a version too.
+#[test]
+fn a_shared_library_is_not_changed_under_a_released_product() {
+    let w = World::new();
+    let work = vendored_products(&w);
+    let base = w.path("");
+    w.ok(&base, &["--yes", "train", "--rc"]);
+    w.ok(&base, &["--yes", "train", "--release"]);
+    w.ok(&w.path("up"), &["--yes", "--next"]);
+    notes(&w.path("up"), ".", "more");
+    w.ok(&base, &["--yes", "train", "--next", "--only", "a"]);
+    notes(&work, "products/a", "up 0.1.1");
+    let err = w.fails(&base, &["--yes", "train"]);
+    assert!(err.contains("b: up 0.1.1 is in this train, but b has no version") && !err.contains("  a: "), "{err}");
+    w.ok(&base, &["--yes", "train", "--skip", "b"]);
+    let err = w.fails(&base, &["--yes", "train"]);
+    assert!(err.contains("b: its pin lib went from v0.1.0 to v0.1.1-pre, but b has no version"), "{err}");
 }
 
 /// `two_projects` with local steps that log to `../log` (outside both
@@ -610,11 +713,11 @@ fn two_local_projects(w: &World) -> (PathBuf, PathBuf) {
 fn local_builds_upstreams_first_with_their_paths() {
     let w = World::new();
     let (up, _down) = two_local_projects(&w);
-    let dry = w.ok(&w.path(""), &["--dry-run", "train", "local"]);
+    let dry = w.ok(&w.path(""), &["--dry-run", "train", "--local"]);
     assert!(dry.contains("[dry-run] nothing was built") && !w.path("log").exists(), "{dry}");
     // Dirty trees are built as they are.
     fs::write(up.join("wip.txt"), "x").unwrap();
-    let out = w.ok(&w.path(""), &["train", "local"]);
+    let out = w.ok(&w.path(""), &["train", "--local"]);
     let up_root = fs::canonicalize(&up).unwrap();
     assert_eq!(
         fs::read_to_string(w.path("log")).unwrap(),
@@ -623,7 +726,7 @@ fn local_builds_upstreams_first_with_their_paths() {
     assert!(out.contains("Built locally:") && out.contains("dirty") && out.contains("clean"), "{out}");
     // Only `down`: the upstream's checkout is used, not built.
     fs::remove_file(w.path("log")).unwrap();
-    w.ok(&w.path(""), &["train", "local", "--only", "down"]);
+    w.ok(&w.path(""), &["train", "--local", "--only", "down"]);
     assert_eq!(fs::read_to_string(w.path("log")).unwrap(), format!("pin {}\nbuilt-down\n", up_root.display()));
 }
 
@@ -632,37 +735,37 @@ fn local_check_and_strict_and_the_trains_pre_flight() {
     let w = World::new();
     let (up, down) = two_local_projects(&w);
     let base = w.path("");
-    w.ok(&base, &["train", "local", "--strict"]);
+    w.ok(&base, &["train", "--local", "--strict"]);
 
     // Dirty: --check refuses before building anything, and so does `run`.
     fs::write(up.join("README.md"), "changed\n").unwrap();
-    let err = w.fails(&base, &["train", "local", "--check"]);
+    let err = w.fails(&base, &["train", "--local", "--check"]);
     assert!(err.contains("not clean") && err.contains("up: uncommitted changes: README.md"), "{err}");
     git(&up, &["checkout", "README.md"]);
     fs::write(up.join("wip.txt"), "x").unwrap();
-    let err = w.fails(&base, &["train", "local", "--check"]);
+    let err = w.fails(&base, &["train", "--local", "--check"]);
     assert!(err.contains("up: uncommitted changes: wip.txt"), "{err}");
-    let err = w.fails(&base, &["--yes", "train", "run"]);
+    let err = w.fails(&base, &["--yes", "train"]);
     assert!(err.contains("the train does not start") && err.contains("up: uncommitted changes"), "{err}");
     assert!(!git(&up, &["ls-remote", "--tags", "origin"]).contains("up-v0.1.0"));
     // Leaving the dirty member out lets the rest through.
-    w.ok(&base, &["train", "local", "--check", "--skip", "up"]);
+    w.ok(&base, &["train", "--local", "--check", "--skip", "up"]);
     fs::remove_file(up.join("wip.txt")).unwrap();
 
     // Committed, not pushed: --check passes, --strict refuses.
     fs::write(down.join("more.txt"), "x").unwrap();
     git(&down, &["add", "more.txt"]);
     git(&down, &["commit", "-q", "-m", "more"]);
-    w.ok(&base, &["train", "local", "--check"]);
-    let err = w.fails(&base, &["train", "local", "--strict"]);
+    w.ok(&base, &["train", "--local", "--check"]);
+    let err = w.fails(&base, &["train", "--local", "--strict"]);
     assert!(err.contains("down: 1 unpushed commit(s) on 'dev-0.1.0'"), "{err}");
-    assert!(w.fails(&base, &["--dry-run", "train", "run"]).contains("the train does not start"));
+    assert!(w.fails(&base, &["--dry-run", "train"]).contains("the train does not start"));
     git(&down, &["push", "-q"]);
-    w.ok(&base, &["train", "local", "--strict"]);
+    w.ok(&base, &["train", "--local", "--strict"]);
 
     // Behind its upstream.
     git(&down, &["reset", "-q", "--hard", "HEAD~1"]);
-    let err = w.fails(&base, &["train", "local", "--strict"]);
+    let err = w.fails(&base, &["train", "--local", "--strict"]);
     assert!(err.contains("down: 'dev-0.1.0' is 1 commit(s) behind 'origin/dev-0.1.0'"), "{err}");
 }
 
@@ -687,7 +790,7 @@ fn remote_commit(work: &Path, tag: &str) -> String {
     out.split('\t').next().unwrap().to_string()
 }
 
-/// `--pre`: plain pre-releases only, the downstream pinned to the upstream's
+/// `release train`: plain pre-releases only, the downstream pinned to the upstream's
 /// `-pre` at its commit; run again, nothing is cut twice.
 #[test]
 fn a_pre_train_pins_downstreams_to_pre_tags() {
@@ -695,12 +798,12 @@ fn a_pre_train_pins_downstreams_to_pre_tags() {
     let (up, down) = pre_train(&w);
     let base = w.path("");
 
-    let dry = w.ok(&base, &["--dry-run", "train", "run", "--pre"]);
-    assert!(dry.contains("up: release (pre-release)"), "{dry}");
-    assert!(dry.contains("down: pin up to up-v0.1.0-pre; release (pre-release)"), "{dry}");
+    let dry = w.ok(&base, &["--dry-run", "train"]);
+    assert!(dry.contains("up: pre-release up-v0.1.0-pre"), "{dry}");
+    assert!(dry.contains("down: pin up to up-v0.1.0-pre; pre-release v0.1.0-pre"), "{dry}");
 
-    let out = w.ok(&base, &["--yes", "train", "run", "--pre"]);
-    assert!(out.contains("Pre-released: up-v0.1.0-pre, v0.1.0-pre"), "{out}");
+    let out = w.ok(&base, &["--yes", "train"]);
+    assert!(out.contains("Pre-released: up up-v0.1.0-pre, down v0.1.0-pre."), "{out}");
     let up_tags = git(&up, &["ls-remote", "--tags", "origin"]);
     assert!(up_tags.contains("refs/tags/up-v0.1.0-pre"), "{up_tags}");
     assert!(!up_tags.lines().any(|l| l.ends_with("refs/tags/up-v0.1.0")), "{up_tags}");
@@ -714,10 +817,10 @@ fn a_pre_train_pins_downstreams_to_pre_tags() {
     assert!(!down_tags.lines().any(|l| l.ends_with("refs/tags/v0.1.0")), "{down_tags}");
     assert_eq!(remote_commit(&down, "v0.1.0-pre"), git(&down, &["rev-parse", "HEAD"]));
 
-    let again = w.ok(&base, &["--yes", "train", "run", "--pre"]);
+    let again = w.ok(&base, &["--yes", "train"]);
     assert!(
-        again.contains("up: nothing to do (pre-released at HEAD")
-            && again.contains("down: nothing to do (pre-released at HEAD"),
+        again.contains("up: nothing to do (pre-release up-v0.1.0-pre is current)")
+            && again.contains("down: nothing to do (pre-release v0.1.0-pre is current)"),
         "{again}"
     );
     // --rc stays refused while the pin is a pre-release.
@@ -731,7 +834,7 @@ fn a_moved_pre_tag_is_repinned() {
     let w = World::new();
     let (up, down) = pre_train(&w);
     let base = w.path("");
-    w.ok(&base, &["--yes", "train", "run", "--pre"]);
+    w.ok(&base, &["--yes", "train"]);
 
     fs::write(up.join("more.txt"), "more\n").unwrap();
     git(&up, &["add", "."]);
@@ -744,8 +847,8 @@ fn a_moved_pre_tag_is_repinned() {
     let pins = w.ok(&down, &["pins"]);
     assert!(pins.contains("PRE MOVED"), "{pins}");
 
-    let out = w.ok(&base, &["--yes", "train", "run", "--pre", "--from", "down"]);
-    assert!(out.contains("down: pin up to up-v0.1.0-pre; release (pre-release)"), "{out}");
+    let out = w.ok(&base, &["--yes", "train", "--from", "down"]);
+    assert!(out.contains("down: pin up to up-v0.1.0-pre; pre-release v0.1.0-pre"), "{out}");
     assert_eq!(
         fs::read_to_string(down.join("deps.txt")).unwrap(),
         format!("up=up-v0.1.0-pre\ncommit={commit}\n")
@@ -755,30 +858,23 @@ fn a_moved_pre_tag_is_repinned() {
     assert!(w.ok(&down, &["pin", "up", "up-v0.1.0-pre"]).contains("already pinned to up-v0.1.0-pre"));
 }
 
-/// After a pre train, the normal train releases upstreams first and re-pins
-/// the downstream from the `-pre` to the release; started past the upstream,
-/// it refuses to put the pin back on an older release.
+/// Started past an upstream that is not released, a release train refuses; a
+/// pin to a `-pre` without its commit is refused before anything starts.
 #[test]
-fn a_release_train_follows_a_pre_train() {
+fn a_train_does_not_start_on_the_wrong_pins() {
     let w = World::new();
     let (up, down) = pre_train(&w);
     let base = w.path("");
-    w.ok(&base, &["--yes", "train", "run", "--pre"]);
+    w.ok(&base, &["--yes", "train", "--rc"]);
+    let err = w.fails(&base, &["--yes", "train", "--release", "--from", "down"]);
+    assert!(err.contains("down: pin up is on up-v0.1.0-pre: up 0.1.0 is not released; release it in this train"), "{err}");
 
-    let err = w.fails(&base, &["--yes", "train", "run", "--from", "down"]);
-    assert!(
-        err.contains("pin up is on up-v0.1.0-pre, which has no release; release up in the train first"),
-        "{err}"
-    );
-    let head = git(&down, &["rev-parse", "HEAD"]);
-
-    w.ok(&base, &["--yes", "train", "run"]);
-    assert_ne!(git(&down, &["rev-parse", "HEAD"]), head);
-    let commit = remote_commit(&up, "up-v0.1.0");
-    assert!(git(&up, &["ls-remote", "--tags", "origin"]).lines().any(|l| l.ends_with("refs/tags/up-v0.1.0")));
-    assert_eq!(
-        fs::read_to_string(down.join("deps.txt")).unwrap(),
-        format!("up=up-v0.1.0\ncommit={commit}\n")
-    );
-    assert!(git(&down, &["ls-remote", "--tags", "origin"]).lines().any(|l| l.ends_with("refs/tags/v0.1.0")));
+    let yaml = fs::read_to_string(down.join("release.yaml")).unwrap().replace(", commit: '(?m)^commit=(\\S+)'", "");
+    fs::write(down.join("release.yaml"), yaml).unwrap();
+    git(&down, &["commit", "-q", "-am", "no commit"]);
+    git(&down, &["push", "-q"]);
+    let head = remote_commit(&up, "up-v0.1.0-pre");
+    let err = w.fails(&base, &["--yes", "train"]);
+    assert!(err.contains("without its commit: add `commit` to its `read`"), "{err}");
+    assert_eq!(remote_commit(&up, "up-v0.1.0-pre"), head);
 }

@@ -16,26 +16,17 @@
 //! with that `origin` and that `tag_prefix` is the upstream, and goes first.
 //! Pins to projects outside the train are left alone. A cycle is an error.
 //!
-//! A member with `release: false` is never changed: `run` prints the update
-//! commands its pins need, for its own publishing procedure.
+//! A member with `release: false` is never changed: after a release the train
+//! prints the update commands its pins need, for its own publishing procedure.
 //!
-//! `status` shows each member's version, whether it is released, the commits
-//! since its last release and its pins. `run` goes member by member, asking
-//! before each: re-pin to the upstreams' newest releases (a released member
-//! first starts its next version with `release --next`), then `release --rc`
-//! and `release --release`. A released member whose pin files changed since
-//! its release (another member re-pinned a library they share) is released
-//! too. A version without release notes (one opened for a re-pin) stops the
-//! train before `--rc`: what a re-pin fixes is for a person to write.
-//! Everything it decides comes from the repositories,
-//! so after a failure `run` again continues where it stopped. Before it starts,
-//! every member it may release or re-pin must be clean and pushed.
-//!
-//! `run --pre` is the same on GitHub with pre-releases only: each pin to a
-//! member goes to that member's `-pre` (at the commit its tag names now),
-//! then a plain `release`; a member pre-released at its HEAD is not cut
-//! again. The releases follow by a plain `run`, which never moves a pin on a
-//! `-pre` back to an older release.
+//! The options are the single product's: `release train` makes pre-releases,
+//! `--rc` release candidates, both pinned to the upstreams' `-pre` tags;
+//! `--release` re-pins the candidates to the upstreams' releases, builds them
+//! again and releases them; `--next` starts the next version of the released
+//! members. `file` reads the members, `facts` finds out how each stands,
+//! `plan` decides everything before anything is changed, `run` carries it
+//! out. All of it comes from the repositories, so after a failure the same
+//! command goes on where the train stopped.
 //!
 //! `local` builds the members from their checkouts instead, in the same order:
 //! each pin's `local` command with the upstream's path, then `local_build`. No
@@ -47,6 +38,7 @@ mod local;
 pub mod plan;
 mod run;
 
-pub use file::FILE_NAME;
+pub use file::{FILE_NAME, Select, Train};
 pub use local::local;
-pub use run::{run, status};
+pub use plan::Mode;
+pub use run::{next, run, status};

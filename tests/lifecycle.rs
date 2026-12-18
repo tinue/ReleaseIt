@@ -13,6 +13,7 @@ const FAKE_GH: &str = r#"#!/bin/bash
 # Minimal gh stand-in. State: $GH_STATE/<tag>.json; log: $GH_STATE/log.
 echo "$*" >> "$GH_STATE/log"
 case "$1 $2" in
+  "auth status") ! [ -e "$GH_STATE/no-login" ] ;;
   "release view")
     if [ -e "$GH_STATE/no-login" ]; then echo "HTTP 401: Bad credentials" >&2; exit 1; fi
     f="$GH_STATE/$3.json"; [ -f "$f" ] || { echo "release not found" >&2; exit 1; }
