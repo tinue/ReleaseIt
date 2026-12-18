@@ -1,8 +1,5 @@
 //! GitHub Actions build steps.
 //!
-//! `github-tag-push`: the workflow triggers on the -pre tag push and publishes
-//! the pre-release itself; we only wait for it.
-//!
 //! `github-dispatch`: the workflow is workflow_dispatch-only with no publish
 //! job; we trigger it against the -pre tag, wait, download its artifacts and
 //! hand them back as assets. Each artifact is one complete, directly runnable
@@ -29,18 +26,13 @@ enum Run {
     Find { sha: String, since: String },
 }
 
-/// Start `step` for the -pre tag at commit `sha`: dispatch it (a tag-push
-/// workflow was started by the push). Recent `gh` prints the URL of the run
+/// Dispatch `step` for the -pre tag at commit `sha`. Recent `gh` prints the URL of the run
 /// it dispatched; we keep its ID so `finish` waits on that run instead of
 /// searching for it by commit.
 pub fn start<'a>(ctx: &Ctx, step: CiStep<'a>, sha: &str, since: &str) -> Result<Pending<'a>> {
-    let mut reported = None;
-    if step.event == "workflow_dispatch" {
-        println!("Triggering {} at {} (commit {})…", step.workflow, ctx.pre_tag, git::short(sha));
-        let out = ctx.run_output("gh", &["workflow", "run", step.workflow, "--ref", &ctx.pre_tag])?;
-        reported = gh::dispatched_run_id(&out);
-    }
-    let run = match reported {
+    println!("Triggering {} at {} (commit {})…", step.workflow, ctx.pre_tag, git::short(sha));
+    let out = ctx.run_output("gh", &["workflow", "run", step.workflow, "--ref", &ctx.pre_tag])?;
+    let run = match gh::dispatched_run_id(&out) {
         Some(id) => Run::Known(id),
         None => Run::Find { sha: sha.to_owned(), since: since.to_owned() },
     };
@@ -62,7 +54,7 @@ pub fn finish(ctx: &Ctx, p: Pending, work: &Path, assets_dir: &Path) -> Result<V
         }
         Run::Find { sha, since } => {
             println!("Waiting for the {workflow} run to appear…");
-            let id = gh::find_run(workflow, p.step.event, &sha, &since)?;
+            let id = gh::find_run(workflow, &sha, &since)?;
             println!("Found run {id} — waiting for it to finish…");
             id
         }
@@ -70,13 +62,10 @@ pub fn finish(ctx: &Ctx, p: Pending, work: &Path, assets_dir: &Path) -> Result<V
     let reruns = gh::Reruns { count: p.step.reruns, never_in: p.step.no_rerun_steps };
     gh::watch(run_id, &ctx.pre_tag, reruns)?;
 
-    let Some(artifacts) = p.step.artifacts else {
-        return Ok(vec![]);
-    };
     println!("Downloading artifacts from run {run_id}…");
     gh::download(run_id, work)?;
     let mut out = Vec::new();
-    for a in artifacts {
+    for a in p.step.artifacts {
         let dir = work.join(&a.artifact);
         if !dir.is_dir() {
             bail!("expected artifact '{}' not found in run {run_id}", a.artifact);
@@ -85,12 +74,14 @@ pub fn finish(ctx: &Ctx, p: Pending, work: &Path, assets_dir: &Path) -> Result<V
         let [src] = matches.as_slice() else {
             bail!("artifact '{}': '{}' matched {} files, expected exactly 1", a.artifact, a.file, matches.len());
         };
-        let dest = assets_dir.join(&a.name);
+        let own_name = || src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = a.name.clone().unwrap_or_else(own_name);
+        let dest = assets_dir.join(&name);
         std::fs::copy(src, &dest)?;
         if a.executable {
             sh::make_executable(&dest)?;
         }
-        println!("  packaged {}", a.name);
+        println!("  packaged {name}");
         out.push(dest);
     }
     Ok(out)

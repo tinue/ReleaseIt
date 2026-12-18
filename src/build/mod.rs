@@ -38,12 +38,7 @@ pub fn describe(ctx: &Ctx) -> Vec<String> {
             BuildStep::Commands { run, assets } => {
                 format!("run {} command(s) locally, collect {}", run.len(), assets.join(", "))
             }
-            BuildStep::GithubTagPush { workflow, reruns, .. } => {
-                format!(
-                    "wait for {workflow} (triggered by the {} tag push; it publishes the pre-release), re-run failed jobs up to {reruns}×",
-                    ctx.pre_tag
-                )
-            }
+            BuildStep::GithubTagPush { workflow, .. } => format!("{workflow}: github-tag-push, not supported any more"),
             BuildStep::GithubDispatch { workflow, artifacts, reruns, .. } => {
                 format!(
                     "dispatch {workflow} at {}, wait (re-run failed jobs up to {reruns}×), download {} artifact(s)",

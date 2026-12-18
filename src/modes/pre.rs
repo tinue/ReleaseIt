@@ -23,6 +23,9 @@ pub fn run(ctx: &Ctx, rc: bool) -> Result<()> {
         return Ok(());
     }
     super::refuse_promoting(ctx)?;
+    if let Some(why) = ctx.cfg.unbuildable() {
+        bail!("{why}.");
+    }
     let _stash = StashGuard::acquire(ctx)?;
     git::require_clean_index()?;
     let upstream = git::upstream(&branch)?;
@@ -86,7 +89,7 @@ pub fn attach(ctx: &Ctx, run_id: u64) -> Result<()> {
     require_notes(ctx)?;
     let step = match ctx.cfg.build.iter().filter_map(BuildStep::ci).collect::<Vec<_>>().as_slice() {
         [one] => *one,
-        [] => bail!("--attach finishes a CI build, but this config has no github-dispatch or github-tag-push step."),
+        [] => bail!("--attach finishes a CI build, but this config has no github-dispatch step."),
         many => bail!("--attach takes the run of one CI build step; this config has {}.", many.len()),
     };
     let tag_sha = git::remote_tag_commit(&ctx.pre_tag)?
@@ -101,13 +104,12 @@ pub fn attach(ctx: &Ctx, run_id: u64) -> Result<()> {
             git::short(&tag_sha)
         );
     }
-    if run.event != step.event {
+    if run.event != "workflow_dispatch" {
         bail!(
-            "CI run {run_id} ({}) was started by '{}', but the {} step expects '{}'.",
+            "CI run {run_id} ({}) was started by '{}', but the {} step is dispatched.",
             run.workflow_name,
             run.event,
-            step.workflow,
-            step.event
+            step.workflow
         );
     }
 
@@ -178,20 +180,12 @@ fn build_and_publish(ctx: &Ctx, phase: Phase) -> Result<()> {
     let work = tempfile::tempdir()?;
     let work = work.path();
     let assets = build::run(ctx, phase, work)?;
-
-    // With no assets of its own, a github-tag-push workflow published it.
-    let ci_publishes = ctx.cfg.build.iter().any(|s| matches!(s, BuildStep::GithubTagPush { .. }));
-    if !(assets.is_empty() && ci_publishes) {
-        let paths: Vec<&str> = assets.iter().map(|p| sh::path_str(p)).collect::<Result<_>>()?;
-        gh::publish_pre(ctx, &paths)?;
-    }
+    let paths: Vec<&str> = assets.iter().map(|p| sh::path_str(p)).collect::<Result<_>>()?;
+    gh::publish_pre(ctx, &paths)?;
     let r = gh::view(&ctx.pre_tag)?
         .with_context(|| format!("the build finished but there is no GitHub release '{}'", ctx.pre_tag))?;
     println!("Done.  Pre-release {}: {}  ({} assets)", ctx.pre_tag, r.url, r.assets.len());
-    // What this run built; only a release CI published itself is installed
-    // from its assets.
-    let published = if assets.is_empty() { r.asset_names() } else { Vec::new() };
-    install::run(ctx, &assets, &published, work)?;   // a failed install only warns
+    install::run(ctx, &assets, work)?; // a failed install only warns
     super::post_release(ctx)
 }
 

@@ -1,7 +1,5 @@
 //! After `release` / `release --rc` has published: install the build on this
-//! Mac, from the assets of this build — the local files this run built, or,
-//! when CI published the release itself, downloaded from the GitHub release. The .app of every
-//! .dmg asset goes into `apps_dir` (exactly the app a later download of the
+//! Mac, from the assets of this build. The .app of every .dmg asset goes into `apps_dir` (exactly the app a later download of the
 //! DMG would give), every .vsix asset into VS Code, each configured binary
 //! into `bin_dir`.
 
@@ -37,40 +35,20 @@ fn produces(ctx: &Ctx, kind: fn(&str) -> bool) -> bool {
     use crate::config::BuildStep;
     ctx.cfg.build.iter().any(|s| match s {
         BuildStep::XcodeDmg(_) => kind("x.dmg"),
-        BuildStep::GithubDispatch { artifacts, .. } => artifacts.iter().any(|a| kind(&a.name)),
+        BuildStep::GithubDispatch { artifacts, .. } => artifacts.iter().any(|a| kind(a.name.as_deref().unwrap_or(&a.file))),
         BuildStep::Commands { assets, .. } => assets.iter().any(|a| kind(a)),
         BuildStep::GithubTagPush { .. } => false,
     })
 }
 
-/// `local`: the assets this run built; `published`: the asset names of the
-/// GitHub pre-release, given only when CI published it (no `local`), never
-/// to add to `local`: an asset an earlier run left there is not this build;
-/// `work`: scratch space for downloads and mounts.
-pub fn run(ctx: &Ctx, local: &[PathBuf], published: &[String], work: &Path) -> Result<()> {
+/// `assets`: the files this run built or collected; `work`: scratch space for
+/// mounts.
+pub fn run(ctx: &Ctx, assets: &[PathBuf], work: &Path) -> Result<()> {
     let i = &ctx.cfg.release.install;
     if !cfg!(target_os = "macos") {
         return Ok(());
     }
-    let mut names: Vec<String> = local.iter().filter_map(|p| Some(p.file_name()?.to_str()?.to_owned())).collect();
-    for n in published {
-        if !names.contains(n) {
-            names.push(n.clone());
-        }
-    }
-    let downloads = work.join("install");
-    let fetch = |name: &str| -> Result<PathBuf> {
-        if let Some(p) = local.iter().find(|p| p.file_name().and_then(|f| f.to_str()) == Some(name)) {
-            return Ok(p.clone());
-        }
-        println!("Downloading {name} from {}…", ctx.pre_tag);
-        std::fs::create_dir_all(&downloads)?;
-        sh::run(
-            "gh",
-            &["release", "download", &ctx.pre_tag, "--pattern", name, "--dir", sh::path_str(&downloads)?, "--clobber"],
-        )?;
-        Ok(downloads.join(name))
-    };
+    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
 
     // The release is published by now: a failed install is a warning, and
     // the other assets are still installed.
@@ -82,19 +60,19 @@ pub fn run(ctx: &Ctx, local: &[PathBuf], published: &[String], work: &Path) -> R
         }
     };
     if i.apps {
-        for name in names.iter().filter(|n| is_dmg(n)) {
-            warn(name, (|| install_app(&fetch(name)?, &expand_home(&i.apps_dir)?, work))());
+        for a in assets.iter().filter(|a| is_dmg(&name(a))) {
+            warn(&name(a), (|| install_app(a, &expand_home(&i.apps_dir)?, work))());
         }
     }
     if i.extensions {
-        for name in names.iter().filter(|n| is_vsix(n)) {
-            warn(name, (|| install_extension(&fetch(name)?))());
+        for a in assets.iter().filter(|a| is_vsix(&name(a))) {
+            warn(&name(a), install_extension(a));
         }
     }
     for b in &i.binaries {
-        let matches: Vec<&String> = names.iter().filter(|n| glob_match(&b.asset, n)).collect();
+        let matches: Vec<&PathBuf> = assets.iter().filter(|a| glob_match(&b.asset, &name(a))).collect();
         let r = match matches.as_slice() {
-            [name] => (|| install_binary(&fetch(name)?, b, &expand_home(&i.bin_dir)?, work))(),
+            [a] => (|| install_binary(a, b, &expand_home(&i.bin_dir)?, work))(),
             _ => Err(anyhow::anyhow!(
                 "install.binaries: asset '{}' matched {} assets, expected exactly 1",
                 b.asset,

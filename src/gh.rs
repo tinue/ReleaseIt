@@ -111,15 +111,14 @@ const FIND_RUN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Find the workflow run for `sha` created at or after `since` (RFC 3339,
 /// UTC — GitHub's createdAt format, so plain string comparison orders them).
 /// Polls for up to `FIND_RUN_TIMEOUT`, since a run can take a while to be
-/// listed. Used when the run's ID isn't known (tag-push workflows, or a
-/// dispatch that reported no run).
-pub fn find_run(workflow: &str, event: &str, sha: &str, since: &str) -> Result<u64> {
+/// listed. Used when the dispatch reported no run.
+pub fn find_run(workflow: &str, sha: &str, since: &str) -> Result<u64> {
     let start = std::time::Instant::now();
     while start.elapsed() < FIND_RUN_TIMEOUT {
         if let Some(json) = sh::try_capture(
             "gh",
             &[
-                "run", "list", &format!("--workflow={workflow}"), &format!("--event={event}"),
+                "run", "list", &format!("--workflow={workflow}"), "--event=workflow_dispatch",
                 &format!("--commit={sha}"), "--json", "databaseId,headSha,createdAt",
             ],
         ) {

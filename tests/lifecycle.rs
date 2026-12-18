@@ -31,7 +31,6 @@ case "$1 $2" in
     echo "$j" | sed "s#https://x/$tag#https://x/$new#" > "$GH_STATE/$new.json"
     [ "$new" != "$tag" ] && rm "$GH_STATE/$tag.json"; true ;;
   "release upload") ;;
-  "release download") cp "$GH_STATE/files/$5" "$7/" ;;
   "workflow run")
     # Recent gh reports the run it started; older gh (no-run-url) does not.
     if [ ! -e "$GH_STATE/no-run-url" ]; then echo "https://github.com/me/demo/actions/runs/43"; fi ;;
@@ -595,36 +594,32 @@ build:
     assert!(!installed.exists(), "--release builds nothing, so installs nothing");
 }
 
+/// GitHub starts no build by itself: a tag-push step is refused before the
+/// tag is pushed. An artifact without `as:` keeps its file name.
 #[test]
-fn installs_a_binary_ci_published() {
+fn builds_are_dispatched_only() {
+    let env = setup_with(
+        "name: Demo\nversion: { preset: cargo }\nchangelog: { wip_marker: WIP }\nbuild:\n  - { kind: github-tag-push, workflow: release.yml }\n",
+    );
+    assert!(fails(&env, &["--yes"]).contains("`kind: github-tag-push` is gone"));
+    assert!(git(&env.remote, &["tag", "-l"]).is_empty(), "no -pre tag pushed");
+
     let env = setup_with(
         r#"
 name: Demo
 version: { preset: cargo }
 changelog: { wip_marker: WIP }
-release:
-  install:
-    bin_dir: ../bin-out
-    binaries: [{ asset: demo-macos.tar.gz, path: demo/bin/demo }]
+release: { install: { bin_dir: ../bin-out, binaries: [{ asset: "App-*.AppImage" }] } }
 build:
-  - kind: github-tag-push
-    workflow: release.yml
+  - kind: github-dispatch
+    workflow: build.yml
+    artifacts: [{ artifact: app-linux, file: "*.AppImage" }]
 "#,
     );
-    // What the workflow would have published.
-    let files = env.gh.state.join("files");
-    fs::create_dir_all(files.join("demo/bin")).unwrap();
-    fs::write(files.join("demo/bin/demo"), "ci\n").unwrap();
-    let tar = Command::new("tar").current_dir(&files).args(["czf", "demo-macos.tar.gz", "demo"]).status().unwrap();
-    assert!(tar.success());
-    fs::write(
-        env.gh.state.join("v0.1.0-pre.json"),
-        r#"{"isPrerelease":true,"isDraft":false,"assets":[{"name":"demo-macos.tar.gz"},{"name":"demo-linux.tar.gz"}],"url":"https://x/v0.1.0-pre"}"#,
-    )
-    .unwrap();
     ok(&env, &["--yes"]);
-    assert!(gh_log(&env).contains("release download v0.1.0-pre --pattern demo-macos.tar.gz"));
-    assert_eq!(fs::read_to_string(env.work.join("../bin-out/demo")).unwrap(), "ci\n");
+    let log = gh_log(&env);
+    let create = log.lines().find(|l| l.starts_with("release create")).expect("created");
+    assert!(create.contains("/App-0.1.0.AppImage"), "{create}");
 }
 
 /// One product of a repository with several: `release -C products/p` on
