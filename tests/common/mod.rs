@@ -40,6 +40,7 @@ impl FakeGh {
             .env("PATH", &self.path)
             .env("GH_STATE", &self.state)
             .env("RELEASEIT_PROJECT_LIST", list)
+            .env("RELEASEIT_POLL_SECS", "0")
             .output()
             .unwrap();
         eprintln!(

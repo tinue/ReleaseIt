@@ -15,20 +15,25 @@ echo "$*" >> "$GH_STATE/log"
 case "$1 $2" in
   "release view")
     if [ -e "$GH_STATE/no-login" ]; then echo "HTTP 401: Bad credentials" >&2; exit 1; fi
-    f="$GH_STATE/$3.json"; [ -f "$f" ] || { echo "release not found" >&2; exit 1; }; cat "$f" ;;
+    f="$GH_STATE/$3.json"; [ -f "$f" ] || { echo "release not found" >&2; exit 1; }
+    b=$(grep -o '<!-- releaseit: [^>]*-->' "$GH_STATE/$3.body" 2>/dev/null); sed "s#}\$#,\"body\":\"$b\"}#" "$f" ;;
   "release create")
     tag="$3"; shift 3; assets=""
+    if [ -e "$GH_STATE/fail-$tag" ]; then echo "HTTP 502" >&2; exit 1; fi
+    prev=""; for a in "$@"; do [ "$prev" = "--notes-file" ] && cp "$a" "$GH_STATE/$tag.body"; prev="$a"; done
     while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do assets="$assets${assets:+,}{\"name\":\"$(basename "$1")\"}"; shift; done
     pre=false; for a in "$@"; do [ "$a" = "--prerelease" ] && pre=true; done
     echo "{\"isPrerelease\":$pre,\"isDraft\":false,\"assets\":[$assets],\"url\":\"https://x/$tag\"}" > "$GH_STATE/$tag.json" ;;
   "release edit")
-    tag="$3"; shift 3; new="$tag"; pre=""
+    tag="$3"; shift 3; new="$tag"; pre=""; notes=""
+    if [ -e "$GH_STATE/fail-edit" ]; then echo "HTTP 502" >&2; exit 1; fi
     while [ $# -gt 0 ]; do
-      case "$1" in --tag) new="$2"; shift ;; --prerelease=false) pre=false ;; --prerelease) pre=true ;; esac; shift
+      case "$1" in --tag) new="$2"; shift ;; --notes-file) notes="$2"; shift ;; --prerelease=false) pre=false ;; --prerelease) pre=true ;; esac; shift
     done
     j=$(cat "$GH_STATE/$tag.json")
     [ -n "$pre" ] && j=$(echo "$j" | sed -E "s/\"isPrerelease\":(true|false)/\"isPrerelease\":$pre/")
     echo "$j" | sed "s#https://x/$tag#https://x/$new#" > "$GH_STATE/$new.json"
+    [ -n "$notes" ] && cp "$notes" "$GH_STATE/$new.body"
     [ "$new" != "$tag" ] && rm "$GH_STATE/$tag.json"; true ;;
   "release upload") ;;
   "workflow run")
@@ -36,13 +41,18 @@ case "$1 $2" in
     if [ ! -e "$GH_STATE/no-run-url" ]; then echo "https://github.com/me/demo/actions/runs/43"; fi ;;
   "workflow view") if [ -e "$GH_STATE/no-workflow" ]; then exit 1; fi ;;
   "run list")
-    echo "[{\"databaseId\":7,\"headSha\":\"old\",\"createdAt\":\"2000-01-01T00:00:00Z\"},{\"databaseId\":42,\"headSha\":\"$(git rev-parse HEAD)\",\"createdAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}]" ;;
+    if [ -e "$GH_STATE/runs.json" ]; then cat "$GH_STATE/runs.json"; exit 0; fi
+    echo "[{\"databaseId\":7,\"headSha\":\"old\",\"createdAt\":\"2000-01-01T00:00:00Z\"},{\"databaseId\":42,\"headSha\":\"$(git rev-parse HEAD)\",\"headBranch\":\"dev\",\"createdAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}]" ;;
   "run watch")
     # watch-404: GitHub doesn't know the run yet, once.
     if [ -e "$GH_STATE/watch-404" ]; then rm "$GH_STATE/watch-404"; exit 1; fi
-    [ "$3" = 42 ] || [ "$3" = 43 ] ;;
+    # run-ended holds how a run that failed ended, until it is re-run.
+    [ ! -e "$GH_STATE/run-ended" ] && { [ "$3" = 42 ] || [ "$3" = 43 ]; } ;;
+  "run rerun") rm "$GH_STATE/run-ended" ;;
   "run view")
     if [ -e "$GH_STATE/view-404" ]; then rm "$GH_STATE/view-404"; exit 1; fi
+    if [ -e "$GH_STATE/run-ended" ]; then
+      echo "{\"status\":\"completed\",\"conclusion\":\"$(cat "$GH_STATE/run-ended")\",\"jobs\":[]}"; exit 0; fi
     sha=$(cat "$GH_STATE/run-sha" 2>/dev/null || git rev-parse v0.1.0-pre)
     echo "{\"headSha\":\"$sha\",\"workflowName\":\"Build\",\"event\":\"workflow_dispatch\",\"status\":\"in_progress\",\"url\":\"https://x/runs/$3\",\"conclusion\":null,\"jobs\":[]}" ;;
   "run download")
@@ -159,7 +169,14 @@ fn full_cycle() {
     // CHANGELOG untouched by a plain pre-release.
     assert!(fs::read_to_string(env.work.join("CHANGELOG.md")).unwrap().contains("## [0.1.0] - WIP"));
 
-    // Re-cut updates instead of creating.
+    // Built as it is already: nothing to do, also after the notes say so.
+    let log = gh_log(&env).lines().count();
+    assert!(ok(&env, &["--yes"]).contains("Demo 0.1.0 is pre-released as it is"));
+    assert!(gh_log(&env).lines().skip(log).all(|l| l.starts_with("release view")));
+
+    // Re-cut on a new commit, an empty one will do: updates instead of creating.
+    git(&env.work, &["commit", "-q", "--allow-empty", "-m", "again"]);
+    git(&env.work, &["push", "-q"]);
     ok(&env, &["--yes"]);
     assert!(gh_log(&env).contains("release edit v0.1.0-pre --title"));
     assert!(gh_log(&env).contains("release upload v0.1.0-pre"));
@@ -436,6 +453,117 @@ fn attach_finishes_the_pre_release_with_the_given_run() {
     for name in ["demo.bin", "Demo-linux.AppImage"] {
         assert!(create_line.contains(name), "{name} missing: {create_line}");
     }
+}
+
+/// A pre-release whose CI run did not end well counts as unfinished: `release`
+/// again goes on with that run instead of building anew, or skipping it.
+#[test]
+fn an_unfinished_ci_build_is_continued() {
+    let env = setup_with(DISPATCH_YAML);
+    fs::write(env.gh.state.join("run-ended"), "failure").unwrap();
+    assert!(fails(&env, &["--yes"]).contains("CI run 43 for v0.1.0-pre failed"));
+    let sha = git(&env.work, &["rev-parse", "HEAD"]);
+    let run = |id: u32, branch: &str| {
+        format!("{{\"databaseId\":{id},\"headSha\":\"{sha}\",\"headBranch\":\"{branch}\",\"createdAt\":\"2026-01-0{}T00:00:00Z\"}}", id % 10)
+    };
+    // Run 49 is newer, but was dispatched at a branch.
+    fs::write(env.gh.state.join("runs.json"), format!("[{},{}]", run(43, "v0.1.0-pre"), run(49, "dev-0.1.0"))).unwrap();
+
+    let seen = gh_log(&env).len();
+    ok(&env, &["--yes"]);
+    let log = gh_log(&env)[seen..].to_string();
+    assert!(log.contains("run rerun 43 --failed") && !log.contains("workflow run"), "{log}");
+    assert!(log.contains("release create v0.1.0-pre"), "{log}");
+    assert!(ok(&env, &["--yes"]).contains("pre-released as it is"));
+
+    // Published, but stopped before it was marked finished: collected again.
+    let body = env.gh.state.join("v0.1.0-pre.body");
+    fs::write(&body, "notes\n").unwrap();
+    let seen = gh_log(&env).len();
+    ok(&env, &["--yes"]);
+    let log = gh_log(&env)[seen..].to_string();
+    assert!(!log.contains("rerun") && !log.contains("workflow run") && log.contains("run download 43"), "{log}");
+    assert!(fs::read_to_string(&body).unwrap().contains(&format!("<!-- releaseit: built {sha} -->")));
+
+    // A cancelled run, or none at all: dispatched again.
+    for runs in [format!("[{}]", run(43, "v0.1.0-pre")), "[]".to_string()] {
+        fs::write(&body, "notes\n").unwrap();
+        fs::write(env.gh.state.join("runs.json"), &runs).unwrap();
+        if runs != "[]" {
+            fs::write(env.gh.state.join("run-ended"), "cancelled").unwrap();
+        }
+        let seen = gh_log(&env).len();
+        let out = release(&env, &["--yes"]);
+        let log = gh_log(&env)[seen..].to_string();
+        assert!(log.contains("workflow run build.yml --ref v0.1.0-pre"), "{log}");
+        assert_eq!(out.status.success(), runs == "[]");
+        let _ = fs::remove_file(env.gh.state.join("run-ended"));
+    }
+}
+
+/// What is built here only is built again.
+#[test]
+fn an_unfinished_local_build_is_cut_again() {
+    let env = setup();
+    fs::write(env.gh.state.join("fail-v0.1.0-pre"), "").unwrap();
+    fails(&env, &["--yes"]);
+    assert_eq!(git(&env.remote, &["tag"]), "v0.1.0-pre");
+    fs::remove_file(env.gh.state.join("fail-v0.1.0-pre")).unwrap();
+    assert!(ok(&env, &["--yes"]).contains("Done.  Pre-release v0.1.0-pre"));
+}
+
+/// `--release` stopped at each point is finished by running it again.
+#[test]
+fn an_interrupted_release_is_finished_by_running_it_again() {
+    let candidate = || {
+        let env = setup();
+        ok(&env, &["--yes", "--rc"]);
+        env
+    };
+    let released = |env: &Env| {
+        assert_eq!(git(&env.remote, &["tag"]), "v0.1.0");
+        assert_eq!(git(&env.remote, &["log", "--format=%s", "main"]), "Release v0.1.0\ninit");
+        assert_eq!(git(&env.remote, &["rev-parse", "v0.1.0^{commit}"]), git(&env.remote, &["rev-parse", "main"]));
+        assert_eq!(git(&env.work, &["rev-parse", "--abbrev-ref", "HEAD"]), "dev-0.1.0");
+        assert!(env.gh.state.join("v0.1.0.json").exists());
+        assert!(!fs::read_to_string(env.gh.state.join("v0.1.0.body")).unwrap().contains("releaseit:"));
+    };
+    // origin refuses pushes to refs matching `what`.
+    let refuse = |env: &Env, what: &str| {
+        let hook = env.remote.join("hooks/update");
+        fs::write(&hook, format!("#!/bin/sh\ncase \"$1\" in {what}) exit 1 ;; esac\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    // The push to main, then the push of the tag: back on the dev branch,
+    // with the stashed changes.
+    for what in ["refs/heads/main", "refs/tags/v0.1.0"] {
+        let env = candidate();
+        refuse(&env, what);
+        fs::write(env.work.join("README.md"), "dirty\n").unwrap();
+        fails(&env, &["--yes", "--release"]);
+        assert_eq!(git(&env.work, &["rev-parse", "--abbrev-ref", "HEAD"]), "dev-0.1.0");
+        assert_eq!(fs::read_to_string(env.work.join("README.md")).unwrap(), "dirty\n");
+        fs::remove_file(env.remote.join("hooks/update")).unwrap();
+        ok(&env, &["--yes", "--release"]);
+        released(&env);
+    }
+
+    // The GitHub release.
+    let env = candidate();
+    fs::write(env.gh.state.join("fail-edit"), "").unwrap();
+    fails(&env, &["--yes", "--release"]);
+    fs::remove_file(env.gh.state.join("fail-edit")).unwrap();
+    assert!(fails(&env, &["--yes"]).contains("its release is not finished"));
+    ok(&env, &["--yes", "--release"]);
+    released(&env);
+
+    // Only the -pre tag is left.
+    git(&env.work, &["push", "-q", "origin", "dev-0.1.0:refs/tags/v0.1.0-pre"]);
+    assert!(ok(&env, &["--yes", "--release"]).contains("finishing what an interrupted"));
+    released(&env);
+    assert!(ok(&env, &["--yes", "--release"]).contains("nothing to do"));
 }
 
 #[test]

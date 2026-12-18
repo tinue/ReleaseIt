@@ -34,7 +34,8 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     let current = vf.read_text(&sh::capture("git", &["show", &on_main])?)?;
     let next = next_version(ctx, &current, version_override)?;
     let branch = ctx.cfg.next.branch.replace("{version}", &next);
-    if version_override.is_none() && (git::branch_exists_local(&branch) || git::branch_exists_remote(&branch)) {
+    // Only here, not on origin: a --next that stopped halfway. For a person to look at.
+    if version_override.is_none() && git::branch_exists_remote(&branch) {
         println!("{} {next} is started already, on branch '{branch}'; nothing to do:  git checkout {branch}", ctx.cfg.name);
         return Ok(());
     }
@@ -73,8 +74,9 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
 /// says so when it is not. An interrupted `--release` is an error.
 fn released(ctx: &Ctx) -> Result<bool> {
     let p = ctx.project();
-    super::refuse_promoting(ctx)?;
-    if p.phase(&p.remote_tags()?)? == Phase::Released {
+    let phase = p.phase(&p.remote_tags()?)?;
+    super::refuse_promoting(ctx, phase)?;
+    if phase == Phase::Released {
         return Ok(true);
     }
     println!("{} {} is not released yet; nothing to do: it is the next version.", ctx.cfg.name, ctx.version);

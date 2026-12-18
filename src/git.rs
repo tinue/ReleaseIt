@@ -15,9 +15,14 @@ pub fn head() -> Result<String> {
 
 /// The commit `tag` points at on origin, or `None` if origin has no such tag.
 pub fn remote_tag_commit(tag: &str) -> Result<Option<String>> {
+    remote_tag_commit_in(std::path::Path::new("."), tag)
+}
+
+/// `remote_tag_commit` for the repository at `dir`.
+pub fn remote_tag_commit_in(dir: &std::path::Path, tag: &str) -> Result<Option<String>> {
     let plain = format!("refs/tags/{tag}");
     let peeled = format!("{plain}^{{}}");
-    let out = sh::capture("git", &["ls-remote", "origin", &plain, &peeled])?;
+    let out = sh::capture("git", &["-C", sh::path_str(dir)?, "ls-remote", "origin", &plain, &peeled])?;
     let refs: Vec<(&str, &str)> = out.lines().filter_map(|l| l.split_once('\t')).collect();
     // An annotated tag lists its commit as the peeled ref.
     let pick = |name: &str| refs.iter().find(|(_, r)| *r == name).map(|(sha, _)| sha.to_string());
@@ -85,6 +90,32 @@ impl Drop for StashGuard {
             if let Err(e) = sh::run("git", &["stash", "pop"]) {
                 eprintln!("Warning: {e}. Your changes are still in `git stash list`.");
             }
+        }
+    }
+}
+
+/// Back to the branch a run started from when it ends early on another one, so
+/// that it can be run again. Only for runs that begin with a clean index and
+/// hold a `StashGuard`: what is dropped is the run's own unfinished work.
+pub struct BranchGuard {
+    branch: Option<String>,
+}
+
+impl BranchGuard {
+    pub fn new(ctx: &Ctx, branch: &str) -> Self {
+        Self { branch: (!ctx.dry_run).then(|| branch.to_string()) }
+    }
+}
+
+impl Drop for BranchGuard {
+    fn drop(&mut self) {
+        let Some(branch) = &self.branch else { return };
+        if current_branch().is_ok_and(|b| b == *branch) {
+            return;
+        }
+        println!("Back to {branch}…");
+        if let Err(e) = sh::run("git", &["checkout", "-q", "-f", branch]) {
+            eprintln!("Warning: {e}. Check out '{branch}' yourself before you run this again.");
         }
     }
 }

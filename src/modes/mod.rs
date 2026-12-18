@@ -18,24 +18,20 @@ fn post_release(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Whether the current version has something to pre-release or release; says
-/// why when it has not (released already, or nothing in it yet).
-fn has_work(ctx: &Ctx) -> Result<bool> {
-    let p = ctx.project();
-    let tags = p.remote_tags()?;
-    match p.nothing_to_release(p.phase(&tags)?, &tags)? {
-        Some(why) => {
-            println!("{why}");
-            Ok(false)
-        }
-        None => Ok(true),
+/// Whether the current version, in state `phase`, has something to
+/// pre-release or release; says why when it has not (released already, or
+/// nothing in it yet).
+fn has_work(ctx: &Ctx, phase: State, tags: &[String]) -> Result<bool> {
+    let why = ctx.project().nothing_to_release(phase, tags)?;
+    if let Some(why) = &why {
+        println!("{why}");
     }
+    Ok(why.is_none())
 }
 
-/// A pre-release of a version whose `--release` was interrupted is refused.
-fn refuse_promoting(ctx: &Ctx) -> Result<()> {
-    let p = ctx.project();
-    if p.phase(&p.remote_tags()?)? == State::Promoting {
+/// Nothing but `--release` goes on from an interrupted `--release`.
+fn refuse_promoting(ctx: &Ctx, phase: State) -> Result<()> {
+    if phase == State::Promoting {
         bail!("{} has its tag {}, but its release is not finished: run `release --release` again.", ctx.version, ctx.tag);
     }
     Ok(())

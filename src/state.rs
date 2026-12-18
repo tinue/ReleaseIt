@@ -6,7 +6,7 @@
 use crate::changelog::{self, Audience};
 use crate::config::Config;
 use crate::version::VersionFile;
-use crate::{gh, pins, sh};
+use crate::{gh, git, pins, sh};
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -23,6 +23,21 @@ pub enum Phase {
     Empty,
     /// Not released, with release notes: it can be released.
     Open,
+}
+
+/// The state of the current version's pre-release, with the commit its `-pre`
+/// tag names on origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pre {
+    /// Origin has no `-pre` tag.
+    None,
+    /// The project changed since the tag.
+    Outdated(String),
+    /// The tag is current, but its build was not finished and published: the
+    /// pre-release does not name the tag's commit as built.
+    Unfinished(String),
+    /// Built from the tag's commit, published, and current.
+    Finished(String),
 }
 
 /// A project: its directory and its `release.yaml`.
@@ -84,6 +99,46 @@ impl Project<'_> {
             return Ok(if done { Phase::Released } else { Phase::Promoting });
         }
         Ok(if self.notes()?.is_empty() { Phase::Empty } else { Phase::Open })
+    }
+
+    /// The state of the current version's pre-release.
+    pub fn pre(&self) -> Result<Pre> {
+        let tag = format!("{}-pre", self.tag(&self.version()?));
+        let Some(commit) = git::remote_tag_commit_in(self.root, &tag)? else {
+            return Ok(Pre::None);
+        };
+        self.fetch_tag(&tag)?;
+        if !self.files_since(&commit)?.is_some_and(|f| f.is_empty()) {
+            return Ok(Pre::Outdated(commit));
+        }
+        let built = gh::view_in(self.root, &tag)?.filter(|r| r.is_prerelease).and_then(|r| r.built_commit());
+        Ok(if built.is_some_and(|b| b == commit) { Pre::Finished(commit) } else { Pre::Unfinished(commit) })
+    }
+
+    /// The files (from the repository's top) the commits from `commit` to HEAD
+    /// touch, without other products': in a repository with several products a
+    /// commit to one leaves the others' builds current. None when the history
+    /// was rewritten since, or a commit touches nothing at all (made to build
+    /// again).
+    pub fn files_since(&self, commit: &str) -> Result<Option<Vec<String>>> {
+        let root = sh::path_str(self.root)?;
+        if !sh::succeeds("git", &["-C", root, "merge-base", "--is-ancestor", commit, "HEAD"]) {
+            return Ok(None);
+        }
+        let log = self.git(&["log", "-m", "--first-parent", "--format=%x00", "--name-only", &format!("{commit}..HEAD"), "--", ":/"])?;
+        // Without a path git lists the empty commits too.
+        let all = self.git(&["rev-list", "--count", "--first-parent", &format!("{commit}..HEAD")])?;
+        if log.split('\0').skip(1).count().to_string() != all {
+            return Ok(None);
+        }
+        let own = self.git(&["rev-parse", "--show-prefix"])?;
+        let products = self.git(&["ls-files", "--full-name", "--", ":/release.yaml", ":/**/release.yaml"])?;
+        let products: Vec<&str> = products.lines().filter_map(|p| p.strip_suffix(crate::config::FILE_NAME)).collect();
+        let mut files: Vec<String> =
+            log.split(['\0', '\n']).filter(|f| !f.is_empty() && !of_another(f, own.trim(), &products)).map(String::from).collect();
+        files.sort();
+        files.dedup();
+        Ok(Some(files))
     }
 
     /// Bring origin's `tag` here: it may only be there.
@@ -151,9 +206,32 @@ impl Project<'_> {
     }
 }
 
+/// Whether `file` belongs to another product than the one in directory `own`:
+/// the nearest directory with a `release.yaml` (`products`, each "" or ending
+/// in "/") above it is that product's. The repository's top is everybody's.
+fn of_another(file: &str, own: &str, products: &[&str]) -> bool {
+    products.iter().filter(|d| file.starts_with(**d)).max_by_key(|d| d.len()).is_some_and(|d| !d.is_empty() && *d != own)
+}
+
 /// A commit ReleaseIt makes on its own (`--next`, `--rc`, `--reopen`).
 pub fn is_bookkeeping(subject: &str) -> bool {
     (subject.starts_with("Bump ") && subject.contains("version to "))
         || (subject.starts_with("Set ") && subject.contains(" release date to "))
         || (subject.starts_with("Reopen ") && subject.ends_with(" CHANGELOG entry"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_of_other_products() {
+        let products = ["products/a/", "products/b/"];
+        assert!(of_another("products/b/x.c", "products/a/", &products));
+        assert!(!of_another("products/a/x.c", "products/a/", &products));
+        // Shared: everybody's.
+        assert!(!of_another("vendor/lib/TAG", "products/a/", &products));
+        assert!(!of_another("README.md", "", &["", "products/a/"]));
+        assert!(of_another("products/a/x.c", "", &["", "products/a/"]));
+    }
 }

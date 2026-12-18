@@ -11,6 +11,7 @@ use crate::changelog;
 use crate::config::{Branching, BuildStep};
 use crate::ctx::Ctx;
 use crate::git::{self, StashGuard};
+use crate::state::Pre;
 use crate::ui;
 use crate::{appstore, gh, install, sh};
 use anyhow::{Context, Result, bail};
@@ -19,19 +20,40 @@ pub fn run(ctx: &Ctx, rc: bool) -> Result<()> {
     gh::require()?;
     let branch = git::current_branch()?;
     git::require_release_branch(ctx, &branch, "A pre-release")?;
-    if !super::has_work(ctx)? {
+    let project = ctx.project();
+    let tags = project.remote_tags()?;
+    let phase = project.phase(&tags)?;
+    if !super::has_work(ctx, phase, &tags)? {
         return Ok(());
     }
-    super::refuse_promoting(ctx)?;
+    super::refuse_promoting(ctx, phase)?;
     if let Some(why) = ctx.cfg.unbuildable() {
         bail!("{why}.");
+    }
+    // A release candidate is what gets released: never against a pre-release.
+    crate::pins::guard(&ctx.root, &ctx.cfg.pins, rc)?;
+    // --rc on an open entry makes a new commit: whatever was built is not it.
+    let open = changelog::is_open(&ctx.changelog_text()?, &ctx.version, &ctx.cfg.changelog.wip_marker);
+    if !(rc && open) {
+        match project.pre()? {
+            Pre::Finished(commit) => {
+                println!(
+                    "{} {} is pre-released as it is ({} at {}); nothing to do. To build it again, commit something first.",
+                    ctx.cfg.name,
+                    ctx.version,
+                    ctx.pre_tag,
+                    git::short(&commit)
+                );
+                return Ok(());
+            }
+            Pre::Unfinished(commit) if can_resume(ctx, &commit)? => return resume(ctx, &commit),
+            _ => {}
+        }
     }
     let _stash = StashGuard::acquire(ctx)?;
     git::require_clean_index()?;
     let upstream = git::upstream(&branch)?;
 
-    // A release candidate is what gets released: never against a pre-release.
-    crate::pins::guard(&ctx.root, &ctx.cfg.pins, rc)?;
     if rc {
         stamp_changelog_date(ctx)?;
     }
@@ -72,11 +94,48 @@ pub fn run(ctx: &Ctx, rc: bool) -> Result<()> {
         git::short(&git::head()?)
     ))?;
 
-    let since = (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let since = just_now();
     // -f: the -pre tag is disposable and moves to the latest pre-release commit.
     ctx.run("git", &["tag", "-f", &ctx.pre_tag])?;
     ctx.run("git", &["push", "-f", "origin", &ctx.pre_tag])?;
-    build_and_publish(ctx, Phase::Pre { since: &since })
+    build_and_publish(ctx, Phase::Pre { since: &since }, &git::head()?)
+}
+
+/// Half a minute ago, as GitHub writes times: runs started from now on.
+fn just_now() -> String {
+    (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Whether the pre-release at `commit`, begun and not finished, can be gone on
+/// with: CI builds it. What is built here only is simply built again, as is
+/// what would need another commit checked out.
+fn can_resume(ctx: &Ctx, commit: &str) -> Result<bool> {
+    let ci = ctx.cfg.build.iter().any(|s| s.ci().is_some());
+    Ok(ci && (!builds_locally(ctx) || git::head()? == commit))
+}
+
+fn builds_locally(ctx: &Ctx) -> bool {
+    !ctx.cfg.release.extra_assets.is_empty() || ctx.cfg.build.iter().any(|s| s.ci().is_none())
+}
+
+/// Finish the pre-release at `commit` an earlier `release` began: the tag is
+/// not moved and the checks, which it passed, don't run again.
+fn resume(ctx: &Ctx, commit: &str) -> Result<()> {
+    let _stash = if builds_locally(ctx) {
+        let stash = StashGuard::acquire(ctx)?;
+        git::require_clean_index()?;
+        Some(stash)
+    } else {
+        None
+    };
+    println!("{} {}  (pre-release tag: {})", ctx.cfg.name, ctx.version, ctx.pre_tag);
+    show_plan(ctx)?;
+    ctx.require_confirm(&format!(
+        "'{}' at {} was begun but not finished. Go on with it?",
+        ctx.pre_tag,
+        git::short(commit)
+    ))?;
+    build_and_publish(ctx, Phase::Resume { sha: commit, since: &just_now() }, commit)
 }
 
 /// `release --attach <run>`: finish a pre-release whose CI run was started
@@ -115,9 +174,7 @@ pub fn attach(ctx: &Ctx, run_id: u64) -> Result<()> {
 
     // Local steps and extra assets build from this checkout: it must be the
     // tagged commit.
-    let builds_locally = !ctx.cfg.release.extra_assets.is_empty()
-        || ctx.cfg.build.iter().any(|s| s.ci().is_none());
-    let _stash = if builds_locally {
+    let _stash = if builds_locally(ctx) {
         let stash = StashGuard::acquire(ctx)?;
         git::require_clean_index()?;
         let head = git::head()?;
@@ -144,7 +201,7 @@ pub fn attach(ctx: &Ctx, run_id: u64) -> Result<()> {
         ctx.pre_tag,
         git::short(&tag_sha)
     ))?;
-    build_and_publish(ctx, Phase::Attach(run_id))
+    build_and_publish(ctx, Phase::Attach(run_id), &tag_sha)
 }
 
 fn require_notes(ctx: &Ctx) -> Result<()> {
@@ -171,8 +228,8 @@ fn show_plan(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Build, publish what the build produced, install it here, run `post_release`.
-fn build_and_publish(ctx: &Ctx, phase: Phase) -> Result<()> {
+/// Build `commit`, publish what the build produced, install it here, run `post_release`.
+fn build_and_publish(ctx: &Ctx, phase: Phase, commit: &str) -> Result<()> {
     if ctx.dry_run {
         println!("Done.  [dry-run] No build, nothing published.");
         return super::post_release(ctx);
@@ -182,6 +239,7 @@ fn build_and_publish(ctx: &Ctx, phase: Phase) -> Result<()> {
     let assets = build::run(ctx, phase, work)?;
     let paths: Vec<&str> = assets.iter().map(|p| sh::path_str(p)).collect::<Result<_>>()?;
     gh::publish_pre(ctx, &paths)?;
+    gh::finish_pre(ctx, commit)?;
     let r = gh::view(&ctx.pre_tag)?
         .with_context(|| format!("the build finished but there is no GitHub release '{}'", ctx.pre_tag))?;
     println!("Done.  Pre-release {}: {}  ({} assets)", ctx.pre_tag, r.url, r.assets.len());

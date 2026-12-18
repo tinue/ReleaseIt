@@ -39,6 +39,20 @@ pub fn start<'a>(ctx: &Ctx, step: CiStep<'a>, sha: &str, since: &str) -> Result<
     Ok(Pending { step, run })
 }
 
+/// Go on with `step`'s run for the -pre tag at commit `sha`, started by an
+/// earlier `release`; start one if there is none, or none that can succeed.
+pub fn resume<'a>(ctx: &Ctx, step: CiStep<'a>, sha: &str, since: &str) -> Result<Pending<'a>> {
+    println!("Looking for the {} run of {} (commit {})…", step.workflow, ctx.pre_tag, git::short(sha));
+    match gh::existing_run(step.workflow, &ctx.pre_tag, sha) {
+        Some(id) if gh::revive(id) => Ok(Pending { step, run: Run::Known(id) }),
+        Some(id) => {
+            println!("CI run {id} cannot be used any more.");
+            start(ctx, step, sha, since)
+        }
+        None => start(ctx, step, sha, since),
+    }
+}
+
 /// `release --attach`: `step`'s run is `run_id`, started earlier.
 pub fn attach(step: CiStep<'_>, run_id: u64) -> Pending<'_> {
     Pending { step, run: Run::Known(run_id) }
