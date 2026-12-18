@@ -5,8 +5,8 @@ use super::file::{Member, upstream_of};
 use crate::changelog;
 use crate::config::{Branching, Config, PinCfg};
 use crate::git::{self, Checkout, Strictness};
+use crate::pins;
 use crate::state::{Phase, Pre, Project};
-use crate::{pins, sh};
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -23,11 +23,12 @@ pub struct Pin {
     /// The tag exists, and the pin names the commit the tag names now.
     pub current: bool,
     pub exists: bool,
+    /// The `-pre` tag it names was re-cut since: not at the commit it records.
+    pub moved: bool,
     /// It records the commit too (`read.commit`).
     pub by_commit: bool,
     /// The tag it named in the member's last release, when that is another.
     pub was: Option<String>,
-    pub update: String,
 }
 
 /// A member with a version of its own.
@@ -57,9 +58,6 @@ pub struct Version {
     /// Its build step is of a kind that is gone.
     pub unbuildable: Option<String>,
     pub dev: bool,
-    /// The files since the commit of an outdated pre-release; None when
-    /// nothing says which (or it is not outdated).
-    pub since_pre: Option<Vec<String>>,
     /// Its own files that are changed and not committed.
     pub dirty: Vec<String>,
     /// Its own files that commits on origin change and the checkout lacks.
@@ -68,6 +66,13 @@ pub struct Version {
     pub wrong_branch: Option<String>,
     /// The version the branch's name stands for (`next.branch`).
     pub branch_version: Option<String>,
+}
+
+impl Version {
+    /// The tag of its pre-releases.
+    pub fn pre_tag(&self) -> String {
+        pins::pre_tag(&self.tag)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -86,21 +91,22 @@ pub struct Facts {
 /// The facts of every member. Repositories are read at the same time, the
 /// products of one repository one after the other: they fetch into it.
 pub fn collect(members: &[Member]) -> Result<Vec<Facts>> {
-    let mut repos: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut repos: Vec<(&str, Vec<usize>)> = Vec::new();
     for (i, m) in members.iter().enumerate() {
-        let top = sh::capture("git", &["-C", sh::path_str(&m.root)?, "rev-parse", "--show-toplevel"])?;
-        match repos.iter_mut().find(|(t, _)| *t == top) {
+        match repos.iter_mut().find(|(t, _)| *t == m.top) {
             Some((_, list)) => list.push(i),
-            None => repos.push((top, vec![i])),
+            None => repos.push((&m.top, vec![i])),
         }
     }
     let mut found: Vec<(usize, Facts)> = std::thread::scope(|s| {
         let threads: Vec<_> = repos
             .iter()
-            .map(|(_, list)| {
+            .map(|(top, list)| {
                 s.spawn(move || {
+                    let member = |i: usize| format!("member {}", members[i].name);
+                    let git = git::checkout(Path::new(top), Strictness::Pushed).with_context(|| member(list[0]))?;
                     list.iter()
-                        .map(|&i| Ok((i, of(members, &members[i]).with_context(|| format!("member {}", members[i].name))?)))
+                        .map(|&i| Ok((i, of(members, &members[i], &git).with_context(|| member(i))?)))
                         .collect::<Result<Vec<_>>>()
                 })
             })
@@ -114,19 +120,13 @@ pub fn collect(members: &[Member]) -> Result<Vec<Facts>> {
     Ok(found.into_iter().map(|(_, f)| f).collect())
 }
 
-fn of(members: &[Member], m: &Member) -> Result<Facts> {
-    let top = sh::capture("git", &["-C", sh::path_str(&m.root)?, "rev-parse", "--show-toplevel"])?;
-    let git = git::checkout(Path::new(&top), Strictness::Pushed)?;
-    let version = m.project().map(|p| version(&p, &git)).transpose()?;
+fn of(members: &[Member], m: &Member, git: &Checkout) -> Result<Facts> {
+    let version = m.project().map(|p| version(&p, git)).transpose()?;
     let base = version.as_ref().and_then(|v| v.last_final.clone());
-    // Each asks its upstream's remote: at the same time.
-    let pins = std::thread::scope(|s| {
-        let threads: Vec<_> = m.pins.iter().map(|p| s.spawn(|| pin(members, m, p, base.as_deref()))).collect();
-        threads.into_iter().map(|t| t.join().expect("reading a pin")).collect::<Result<_>>()
-    })?;
+    let pins = pins::each(&m.pins, |p| pin(members, m, p, base.as_deref())).into_iter().collect::<Result<_>>()?;
     Ok(Facts {
         name: m.name.clone(),
-        git,
+        git: git.clone(),
         dir: m.root.display().to_string(),
         changelog: m.cfg.as_ref().map(|c| c.changelog.file.display().to_string()).unwrap_or_default(),
         version,
@@ -149,9 +149,9 @@ fn pin(members: &[Member], m: &Member, p: &PinCfg, last: Option<&str>) -> Result
             None => false,
         },
         exists: commit.is_some(),
+        moved: pins::moved(&m.root, p, &tag, commit.as_deref())?,
         by_commit: p.read.commit.is_some(),
         was,
-        update: p.update.clone(),
         tag,
     })
 }
@@ -165,7 +165,7 @@ fn version(p: &Project, git: &Checkout) -> Result<Version> {
     if let Some(t) = &last_final {
         p.need_final_tag(t)?;
     }
-    let pre = p.pre()?;
+    let pre = p.pre(&tags)?;
     let text = std::fs::read_to_string(p.root.join(&p.cfg.changelog.file)).unwrap_or_default();
     let released = phase == Phase::Released;
     let (late, late_shared) = if released { (p.changed_since(&tag)?, p.shared_since(&tag)?) } else { (vec![], 0) };
@@ -175,15 +175,14 @@ fn version(p: &Project, git: &Checkout) -> Result<Version> {
         // As with `late`: shared files are no reason for a next version.
         (dirty, incoming) = (p.in_own_dir(dirty)?, p.in_own_dir(incoming)?);
     }
-    let since_pre = match &pre {
-        Pre::Outdated(c) => p.files_since(c)?,
-        _ => None,
+    let only_pins_changed = match &pre {
+        Pre::Outdated(Some(files)) => p.all_pin_files(files).unwrap_or(false),
+        _ => false,
     };
     let wrong_branch = wrong_branch(p.cfg, git);
     Ok(Version {
         dated: phase != Phase::Empty && !changelog::is_open(&text, &version, &p.cfg.changelog.wip_marker),
-        only_pins_changed: since_pre.as_ref().is_some_and(|f| p.all_pin_files(f).unwrap_or(false)),
-        since_pre,
+        only_pins_changed,
         dirty,
         incoming,
         branch_version: git.branch.as_deref().and_then(|b| branch_version(p.cfg, b)).map(String::from),
@@ -214,9 +213,8 @@ fn checkout(p: &Project, git: &Checkout, phase: Phase, wrong_branch: Option<&str
         && p.cfg.branching == Branching::Dev
         && phase == Phase::Open
     {
-        let (r, main) = (sh::path_str(p.root)?, &p.cfg.main_branch);
-        sh::capture("git", &["-C", r, "fetch", "-q", "origin", main])?;
-        if !sh::succeeds("git", &["-C", r, "merge-base", "--is-ancestor", &format!("origin/{main}"), "HEAD"]) {
+        let main = &p.cfg.main_branch;
+        if !git::contains_main(p.root, main)? {
             problems.push(format!("{main} has commits that are not on '{branch}':  git merge origin/{main}"));
         }
     }
@@ -226,13 +224,10 @@ fn checkout(p: &Project, git: &Checkout, phase: Phase, wrong_branch: Option<&str
 /// Why no release is made from the branch that is checked out.
 fn wrong_branch(cfg: &Config, git: &Checkout) -> Option<String> {
     let (branch, main) = (git.branch.as_ref()?, &cfg.main_branch);
-    match cfg.branching {
-        Branching::Dev if branch == main => Some(format!("on '{main}', not on a development branch")),
-        Branching::Trunk if !cfg.is_trunk_release_branch(branch) => {
-            Some(format!("on '{branch}', not on '{main}' or a maintenance branch"))
-        }
-        _ => None,
-    }
+    (!cfg.releases_from(branch)).then(|| match cfg.branching {
+        Branching::Dev => format!("on '{main}', not on a development branch"),
+        Branching::Trunk => format!("on '{branch}', not on '{main}' or a maintenance branch"),
+    })
 }
 
 /// The version the name of a dev branch stands for: "1.1.0" of "dev-1.1.0".
@@ -255,7 +250,7 @@ fn newer_branch(p: &Project, version: &str) -> Result<Option<String>> {
     if p.cfg.branching != Branching::Dev {
         return Ok(None);
     }
-    let heads = sh::capture("git", &["-C", sh::path_str(p.root)?, "ls-remote", "--heads", "origin"])?;
+    let heads = git::capture_in(p.root, &["ls-remote", "--heads", "origin"])?;
     Ok(heads
         .lines()
         .filter_map(|l| l.split_once("refs/heads/").map(|(_, b)| b))

@@ -3,7 +3,7 @@
 //! train from starting. No git and no GitHub here.
 
 use super::facts::{Facts, Pin, Version};
-use crate::pins::{is_pre, version_of};
+use crate::pins::{is_pre, supersedes};
 use crate::state::{Phase, Pre};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,8 +60,15 @@ pub struct Plan {
     /// Members among the problems: something is new for them, and they have no
     /// version to take it.
     pub no_version: Vec<usize>,
-    /// With one of these the train does not start.
-    pub problems: Vec<String>,
+    /// With one of these, of these members, the train does not start.
+    pub problems: Vec<(usize, String)>,
+}
+
+impl Plan {
+    /// The problems, each with its member's name.
+    pub fn problem_lines(&self, facts: &[Facts]) -> Vec<String> {
+        self.problems.iter().map(|(i, p)| format!("{}: {p}", facts[*i].name)).collect()
+    }
 }
 
 /// Who takes part: indices of members.
@@ -146,20 +153,20 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
         return Offer::Nothing(None);
     };
     if let Some(b) = &v.newer_branch {
-        plan.problems.push(format!("{name}: {} is checked out, but origin has {b} already:  git checkout {b}", v.version));
+        plan.problems.push((i, format!("{} is checked out, but origin has {b} already:  git checkout {b}", v.version)));
     }
     if sel.pin_only.contains(&i) {
         if repins.is_empty() {
             plan.skipped.push((i, "nothing to pin (pin only)".into()));
         } else {
             if v.phase != Phase::Open && v.phase != Phase::Empty && v.dev {
-                plan.problems.push(format!(
-                    "{name}: {} is released; start its next version before pinning it:  release -C {} --next",
-                    v.version, m.dir
+                plan.problems.push((
+                    i,
+                    format!("{} is released; start its next version before pinning it:  release -C {} --next", v.version, m.dir),
                 ));
             }
-            plan.problems.extend(v.problems.iter().map(|p| format!("{name}: {p}")));
-            check_by_commit(m, &repins, plan);
+            plan.problems.extend(v.problems.iter().map(|p| (i, p.clone())));
+            check_by_commit(i, m, &repins, plan);
             plan.steps.push(Step { member: i, pins: repins, action: Action::Pin, tag: None });
         }
         return standing(name, v, mode);
@@ -168,9 +175,9 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
     let action = match v.phase {
         Phase::Promoting if mode == Mode::Release => Action::FinishRelease,
         Phase::Promoting => {
-            plan.problems.push(format!(
-                "{name}: the release of {} was interrupted; finish it first:  release -C {} --release",
-                v.version, m.dir
+            plan.problems.push((
+                i,
+                format!("the release of {} was interrupted; finish it first:  release -C {} --release", v.version, m.dir),
             ));
             return Offer::New(v.tag.clone());
         }
@@ -181,7 +188,7 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
             Mode::Release => Action::Release,
         },
     };
-    let tag = if mode == Mode::Release { v.tag.clone() } else { format!("{}-pre", v.tag) };
+    let tag = if mode == Mode::Release { v.tag.clone() } else { v.pre_tag() };
     let finished = matches!(v.pre, Pre::Finished(_));
     if mode != Mode::Release && repins.is_empty() && stopped.is_empty() && finished && (mode == Mode::Pre || v.dated) {
         let what = if mode == Mode::Rc { "release candidate" } else { "pre-release" };
@@ -207,8 +214,8 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
             }
         }
     }
-    plan.problems.extend(problems.into_iter().map(|p| format!("{name}: {p}")));
-    check_by_commit(m, &repins, plan);
+    plan.problems.extend(problems.into_iter().map(|p| (i, p)));
+    check_by_commit(i, m, &repins, plan);
     let pins = if action == Action::FinishRelease { vec![] } else { repins };
     plan.steps.push(Step { member: i, pins, action, tag: Some(tag.clone()) });
     Offer::New(tag)
@@ -228,7 +235,7 @@ fn standing(name: &str, v: &Version, mode: Mode) -> Offer {
         Phase::Open => match v.pre {
             Pre::None => last(),
             Pre::Unfinished(_) => Offer::Nothing(Some(format!("the pre-release of {name} {} is not finished", v.version))),
-            Pre::Outdated(_) | Pre::Finished(_) => Offer::There(format!("{}-pre", v.tag)),
+            Pre::Outdated(_) | Pre::Finished(_) => Offer::There(v.pre_tag()),
         },
     }
 }
@@ -245,13 +252,11 @@ fn no_version(facts: &[Facts], i: usize, v: &Version, news: &[(usize, &Offer)], 
         let pin = &m.pins[*k];
         let up = pin.up.map_or(pin.name.as_str(), |u| facts[u].name.as_str());
         match offer {
-            Offer::New(t) => {
-                why.push(format!("{up} {} is in this train", number(t, &pin.prefix)));
-                notes.push(format!("{up} {}", number(t, &pin.prefix)));
-            }
-            Offer::There(t) => {
-                why.push(format!("{up} {} is newer than its pin", number(t, &pin.prefix)));
-                notes.push(format!("{up} {}", number(t, &pin.prefix)));
+            Offer::New(t) | Offer::There(t) => {
+                let n = number(t, &pin.prefix);
+                let is = if matches!(offer, Offer::New(_)) { "in this train" } else { "newer than its pin" };
+                why.push(format!("{up} {n} is {is}"));
+                notes.push(format!("{up} {n}"));
             }
             _ => {
                 why.push(format!("{up} needs a new version"));
@@ -270,27 +275,28 @@ fn no_version(facts: &[Facts], i: usize, v: &Version, news: &[(usize, &Offer)], 
         }
     }
     if !why.is_empty() {
-        let mut s = format!("{name}: {}, but {name} has no version to take it.\n", why.join(" and "));
-        let add = if released {
+        let mut s = format!("{}, but {name} has no version to take it.\n", why.join(" and "));
+        if released {
             s.push_str(&format!("     {} is released:\n       release -C {} --next\n       then add to its {}", v.version, m.dir, m.changelog));
-            ", commit and push:"
         } else {
             s.push_str(&format!("     {} is started, its CHANGELOG entry is empty:\n       add to {}", v.version, m.changelog));
-            ", commit and push:"
-        };
-        s.push_str(add);
+        }
+        s.push_str(", commit and push:");
         s.push_str(&notes.iter().map(|n| format!("  - **{n}**")).collect::<Vec<_>>().join("\n"));
         s.push_str(&format!("\n     or leave it out: --skip {name}"));
-        plan.problems.push(s);
+        plan.problems.push((i, s));
         plan.no_version.push(i);
         return Offer::NextVersion;
     }
     if released && !v.late.is_empty() {
-        plan.problems.push(format!(
-            "{name}: {} is released, but {} file(s) changed since:  release -C {} --next, or --skip {name}",
-            v.version,
-            v.late.len(),
-            m.dir
+        plan.problems.push((
+            i,
+            format!(
+                "{} is released, but {} file(s) changed since:  release -C {} --next, or --skip {name}",
+                v.version,
+                v.late.len(),
+                m.dir
+            ),
         ));
         return Offer::NextVersion;
     }
@@ -303,7 +309,7 @@ fn no_version(facts: &[Facts], i: usize, v: &Version, news: &[(usize, &Offer)], 
             ));
         }
         // Nothing of the released version is lost by this, only newer work.
-        plan.warnings.extend(v.problems.iter().filter(|p| p.contains("uncommitted") || p.contains("unpushed")).map(|p| format!("{name}: {p}")));
+        plan.warnings.extend(m.git.uncommitted().into_iter().chain(m.git.unpushed()).map(|p| format!("{name}: {p}")));
     } else {
         plan.skipped.push((i, format!("{} is empty", v.version)));
         if v.commits > 0 {
@@ -321,7 +327,7 @@ fn no_version(facts: &[Facts], i: usize, v: &Version, news: &[(usize, &Offer)], 
 
 /// Why the member has no release candidate of what it is now; None when it has.
 fn no_candidate(m: &Facts, v: &Version) -> Option<String> {
-    let tag = format!("{}-pre", v.tag);
+    let tag = v.pre_tag();
     if !v.dated {
         return Some(format!("{} has no release candidate", v.version));
     }
@@ -339,12 +345,15 @@ fn no_candidate(m: &Facts, v: &Version) -> Option<String> {
 }
 
 /// A `-pre` tag moves: a pin to one must record the commit too.
-fn check_by_commit(m: &Facts, repins: &[(usize, String)], plan: &mut Plan) {
+fn check_by_commit(i: usize, m: &Facts, repins: &[(usize, String)], plan: &mut Plan) {
     for (k, t) in repins {
         if is_pre(t) && !m.pins[*k].by_commit {
-            plan.problems.push(format!(
-                "{}: pin {} would name {t}, whose tag moves, without its commit: add `commit` to its `read` in {}/release.yaml",
-                m.name, m.pins[*k].name, m.dir
+            plan.problems.push((
+                i,
+                format!(
+                    "pin {} would name {t}, whose tag moves, without its commit: add `commit` to its `read` in {}/release.yaml",
+                    m.pins[*k].name, m.dir
+                ),
             ));
         }
     }
@@ -357,10 +366,7 @@ pub(super) fn newer(pin: &Pin, tag: &str) -> bool {
     if pin.tag == tag {
         return is_pre(tag) && !pin.current;
     }
-    match (version_of(&pin.tag, &pin.prefix), version_of(tag, &pin.prefix)) {
-        (Some(have), Some(new)) => new > have || (new == have && is_pre(&pin.tag)),
-        _ => true,
-    }
+    supersedes(tag, &pin.tag, &pin.prefix).unwrap_or(true)
 }
 
 /// The members in the train below `i`, through any number of pins.
@@ -402,7 +408,6 @@ pub(super) mod tests {
             newer_branch: None,
             unbuildable: None,
             dev: true,
-            since_pre: None,
             dirty: vec![],
             incoming: vec![],
             wrong_branch: None,
@@ -491,17 +496,17 @@ pub(super) mod tests {
             for mode in [Mode::Pre, Mode::Rc] {
                 let p = all(&chain([Open, sde, Open]), mode);
                 assert_eq!(p.problems.len(), 1, "{p:?}");
-                assert!(p.problems[0].contains("cuasm 1.1.0 is in this train, but sde has no version"), "{p:?}");
-                assert!(p.problems[0].contains(says) && p.problems[0].contains("- **cuasm 1.1.0**"), "{p:?}");
+                assert!(p.problems[0].1.contains("cuasm 1.1.0 is in this train, but sde has no version"), "{p:?}");
+                assert!(p.problems[0].1.contains(says) && p.problems[0].1.contains("- **cuasm 1.1.0**"), "{p:?}");
             }
         }
         let p = all(&chain([Open, Released, Released]), Mode::Pre);
         assert_eq!(p.problems.len(), 2);
-        assert!(p.problems[1].contains("sde needs a new version, but emu has no version to take it"), "{p:?}");
+        assert!(p.problems[1].1.contains("sde needs a new version, but emu has no version to take it"), "{p:?}");
         // A release newer than the pin, made outside this train.
         let mut f = chain([Released, Released, Released]);
         (v(&mut f, 0).version, v(&mut f, 0).last_final) = ("1.1.0".into(), Some("v1.1.0".into()));
-        assert!(all(&f, Mode::Pre).problems[0].contains("cuasm 1.1.0 is newer than its pin"));
+        assert!(all(&f, Mode::Pre).problems[0].1.contains("cuasm 1.1.0 is newer than its pin"));
     }
 
     #[test]
@@ -520,7 +525,7 @@ pub(super) mod tests {
         v(&mut f, 1).late = vec!["a".into(), "b".into(), "c".into()];
         v(&mut f, 0).late_shared = 1;
         let p = all(&f, Mode::Pre);
-        assert!(p.problems[0].contains("sde: 1.0.0 is released, but 3 file(s) changed since"), "{p:?}");
+        assert!(p.problem_lines(&f)[0].contains("sde: 1.0.0 is released, but 3 file(s) changed since"), "{p:?}");
         assert!(p.warnings[0].contains("cuasm: 1 shared file(s)"));
         assert!(without(&f, Mode::Pre, &[1]).problems.is_empty());
     }
@@ -529,7 +534,7 @@ pub(super) mod tests {
     fn only_a_finished_current_build_is_done() {
         // 11: the tag alone proves nothing.
         let mut f = chain([Open; 3]);
-        for pre in [Pre::None, Pre::Unfinished("c".into()), Pre::Outdated("c".into())] {
+        for pre in [Pre::None, Pre::Unfinished("c".into()), Pre::Outdated(None)] {
             v(&mut f, 0).pre = pre;
             assert_eq!(members(&all(&f, Mode::Pre)), [0, 1, 2]);
         }
@@ -555,21 +560,21 @@ pub(super) mod tests {
         let p = all(&f, Mode::Release);
         assert!(p.problems.is_empty(), "{p:?}");
         assert_eq!(p.steps[1], Step { member: 1, pins: vec![(0, "v1.1.0".into())], action: Action::Release, tag: Some("v1.1.0".into()) });
-        v(&mut f, 0).pre = Pre::Outdated("c".into());
+        v(&mut f, 0).pre = Pre::Outdated(None);
         v(&mut f, 1).pre = Pre::Unfinished("c".into());
         v(&mut f, 2).dated = false;
         let p = all(&f, Mode::Release);
         assert_eq!(p.problems.len(), 3, "{p:?}");
-        assert!(p.problems[0].contains("cuasm: it changed since the release candidate v1.1.0-pre: `release train --rc` first"));
-        assert!(p.problems[1].contains("sde: the release candidate v1.1.0-pre is not finished"));
-        assert!(p.problems[2].contains("emu: 1.1.0 has no release candidate"));
+        assert!(p.problem_lines(&f)[0].contains("cuasm: it changed since the release candidate v1.1.0-pre: `release train --rc` first"));
+        assert!(p.problem_lines(&f)[1].contains("sde: the release candidate v1.1.0-pre is not finished"));
+        assert!(p.problem_lines(&f)[2].contains("emu: 1.1.0 has no release candidate"));
     }
 
     #[test]
     fn a_release_that_stopped_is_run_again() {
         // cuasm is released; sde is re-pinned to it, and its build failed or
         // did not start.
-        for (pre, only_pins) in [(Pre::Unfinished("c".into()), false), (Pre::Outdated("c".into()), true)] {
+        for (pre, only_pins) in [(Pre::Unfinished("c".into()), false), (Pre::Outdated(None), true)] {
             let mut f = candidates();
             (v(&mut f, 0).phase, v(&mut f, 0).last_final) = (Released, Some("v1.1.0".into()));
             f[1].pins[0].tag = "v1.1.0".into();
@@ -583,25 +588,25 @@ pub(super) mod tests {
         v(&mut f, 0).phase = Promoting;
         let p = all(&f, Mode::Release);
         assert!(p.problems.is_empty() && p.steps[0].action == Action::FinishRelease, "{p:?}");
-        assert!(all(&f, Mode::Pre).problems[0].contains("release -C ../cuasm --release"));
+        assert!(all(&f, Mode::Pre).problems[0].1.contains("release -C ../cuasm --release"));
         // Left out, its downstreams cannot go on either.
-        assert!(without(&f, Mode::Release, &[0]).problems[0].contains("was interrupted"));
+        assert!(without(&f, Mode::Release, &[0]).problems[0].1.contains("was interrupted"));
     }
 
     #[test]
     fn a_pin_never_names_a_pre_release_in_a_release() {
         // Started past sde, which is not released.
         let p = without(&candidates(), Mode::Release, &[0, 1]);
-        assert!(p.problems[0].contains("emu: pin p1 is on v1.1.0-pre: sde 1.1.0 is not released"), "{p:?}");
+        assert!(p.problem_lines(&candidates())[0].contains("emu: pin p1 is on v1.1.0-pre: sde 1.1.0 is not released"), "{p:?}");
         // Outside the train.
         let mut f = candidates();
         f[0].pins = vec![Pin { name: "x".into(), repo: "me/x".into(), tag: "v2.0.0-pre".into(), exists: true, ..Pin::default() }];
         for mode in [Mode::Rc, Mode::Release] {
             v(&mut f, 0).dated = mode == Mode::Release;
-            assert!(all(&f, mode).problems[0].contains("pin x is the pre-release v2.0.0-pre of me/x"));
+            assert!(all(&f, mode).problems[0].1.contains("pin x is the pre-release v2.0.0-pre of me/x"));
         }
         (f[0].pins[0].tag, f[0].pins[0].exists) = ("v2.0.0".into(), false);
-        assert!(all(&f, Mode::Release).problems[0].contains("me/x has no tag v2.0.0"));
+        assert!(all(&f, Mode::Release).problems[0].1.contains("me/x has no tag v2.0.0"));
     }
 
     #[test]
@@ -609,7 +614,7 @@ pub(super) mod tests {
         let mut f = chain([Open; 3]);
         f[1].pins[0].by_commit = false;
         for mode in [Mode::Pre, Mode::Rc] {
-            assert!(all(&f, mode).problems[0].contains("add `commit` to its `read` in ../sde/release.yaml"));
+            assert!(all(&f, mode).problems[0].1.contains("add `commit` to its `read` in ../sde/release.yaml"));
         }
         // Final tags never move.
         let mut f = candidates();
@@ -622,7 +627,7 @@ pub(super) mod tests {
         let mut f = chain([Released; 3]);
         f[2].pins[0].was = Some("v0.9.0".into());
         let p = all(&f, Mode::Pre);
-        assert!(p.problems[0].contains("its pin p1 went from v0.9.0 to v1.0.0"), "{p:?}");
+        assert!(p.problems[0].1.contains("its pin p1 went from v0.9.0 to v1.0.0"), "{p:?}");
     }
 
     #[test]
@@ -655,6 +660,6 @@ pub(super) mod tests {
         let p = plan(&f, Mode::Release, &Selection { order: &order, picked: &order, pin_only: &[1] });
         assert_eq!(p.steps[1], Step { member: 1, pins: vec![(0, "v1.1.0".into())], action: Action::Pin, tag: None });
         // What is below it would be released on a pre-release.
-        assert!(p.problems[0].contains("emu: pin p1 is on v1.1.0-pre"), "{p:?}");
+        assert!(p.problem_lines(&f)[0].contains("emu: pin p1 is on v1.1.0-pre"), "{p:?}");
     }
 }

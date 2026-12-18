@@ -27,7 +27,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     let project = ctx.project();
     let tags = project.remote_tags()?;
     let phase = project.phase(&tags)?;
-    if phase == Phase::Released && tags.contains(&ctx.pre_tag) {
+    if phase == Phase::Released && tags.contains_key(&ctx.pre_tag) {
         println!("{} {} is released; finishing what an interrupted `release --release` left.", ctx.cfg.name, ctx.version);
         remove_pre_tag(ctx);
         return super::post_release(ctx);
@@ -70,9 +70,14 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     retarget_and_verify(ctx, pre_assets)
 }
 
+/// Origin's -pre tag, which may have moved.
+fn fetch_pre_tag(ctx: &Ctx) -> Result<()> {
+    ctx.run("git", &["fetch", "origin", "--quiet", &format!("refs/tags/{0}:refs/tags/{0}", ctx.pre_tag), "--force"])
+}
+
 /// Trunk: tag the commit the -pre tag points at; nothing is merged.
 fn tag_pre_release_commit(ctx: &Ctx, pre_assets: usize) -> Result<()> {
-    ctx.run("git", &["fetch", "origin", "--quiet", &format!("refs/tags/{0}:refs/tags/{0}", ctx.pre_tag), "--force"])?;
+    fetch_pre_tag(ctx)?;
     let commit = sh::capture("git", &["rev-parse", &format!("{}^{{commit}}", ctx.pre_tag)])
         .with_context(|| format!("no tag '{}' to promote", ctx.pre_tag))?;
     ctx.require_confirm(&format!(
@@ -97,17 +102,13 @@ fn tag_and_push(ctx: &Ctx, commit: &str) -> Result<()> {
     ctx.run("git", &["push", "origin", &ctx.tag])
 }
 
-fn tree(rev: &str) -> Result<String> {
-    sh::capture("git", &["rev-parse", &format!("{rev}^{{tree}}")])
-}
-
 /// The final tag an interrupted run pushed holds what the pre-release was
 /// built from.
 fn check_final_tag(ctx: &Ctx) -> Result<()> {
     for t in [&ctx.tag, &ctx.pre_tag] {
         ctx.project().fetch_tag(t)?;
     }
-    if tree(&ctx.tag)? != tree(&ctx.pre_tag)? {
+    if git::tree(&ctx.tag)? != git::tree(&ctx.pre_tag)? {
         bail!("tag {} does not hold what {} was built from. Look at both before going on.", ctx.tag, ctx.pre_tag);
     }
     Ok(())
@@ -142,7 +143,7 @@ fn squash_merge_and_tag(ctx: &Ctx, branch: &str, pre_assets: usize) -> Result<()
     git::checkout_main_ff(ctx)?;
     // Under --dry-run the checkout didn't happen.
     let on_main = if ctx.dry_run { format!("origin/{main}") } else { "HEAD".to_string() };
-    if tree(&on_main)? == tree(&ctx.pre_tag)? {
+    if git::tree(&on_main)? == git::tree(&ctx.pre_tag)? {
         println!("{main} holds {} already, from an interrupted run.", ctx.version);
     } else {
         ctx.run("git", &["merge", "--squash", branch])?;
@@ -160,9 +161,9 @@ fn squash_merge_and_tag(ctx: &Ctx, branch: &str, pre_assets: usize) -> Result<()
 /// files equal the -pre tag's. A commit after the last pre-release (even one
 /// that leaves the build alone) would otherwise ship unbuilt.
 fn require_built_tree(ctx: &Ctx, branch: &str) -> Result<()> {
-    ctx.run("git", &["fetch", "origin", "--quiet", &format!("refs/tags/{0}:refs/tags/{0}", ctx.pre_tag), "--force"])?;
-    let built = tree(&ctx.pre_tag).with_context(|| format!("no tag '{}' to promote", ctx.pre_tag))?;
-    if tree(branch)? != built {
+    fetch_pre_tag(ctx)?;
+    let built = git::tree(&ctx.pre_tag).with_context(|| format!("no tag '{}' to promote", ctx.pre_tag))?;
+    if git::tree(branch)? != built {
         let changed = sh::capture("git", &["diff", "--stat", &ctx.pre_tag, branch]).unwrap_or_default();
         bail!(
             "'{branch}' has changed since {} was built:\n{changed}\n  \

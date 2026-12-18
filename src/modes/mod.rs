@@ -5,6 +5,7 @@ pub mod reopen;
 
 use crate::build::{self, Phase};
 use crate::ctx::Ctx;
+use crate::git::Tags;
 use crate::state::Phase as State;
 use anyhow::{Context, Result, bail};
 
@@ -21,7 +22,7 @@ fn post_release(ctx: &Ctx) -> Result<()> {
 /// Whether the current version, in state `phase`, has something to
 /// pre-release or release; says why when it has not (released already, or
 /// nothing in it yet).
-fn has_work(ctx: &Ctx, phase: State, tags: &[String]) -> Result<bool> {
+fn has_work(ctx: &Ctx, phase: State, tags: &Tags) -> Result<bool> {
     let why = ctx.project().nothing_to_release(phase, tags)?;
     if let Some(why) = &why {
         println!("{why}");

@@ -3,58 +3,10 @@
 
 mod common;
 
-use common::FakeGh;
+use common::{FAKE_GH, FakeGh, git};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-
-const FAKE_GH: &str = r#"#!/bin/bash
-# State: $GH_STATE/<tag>.json per release; $GH_STATE/list-<owner>_<repo>.json
-# answers `release list -R owner/repo`. Log: $GH_STATE/log.
-echo "$*" >> "$GH_STATE/log"
-case "$1 $2" in
-  "auth status") ! [ -e "$GH_STATE/no-login" ] ;;
-  "release view")
-    f="$GH_STATE/$3.json"; [ -f "$f" ] || { echo "release not found" >&2; exit 1; }
-    b=$(grep -o '<!-- releaseit: [^>]*-->' "$GH_STATE/$3.body" 2>/dev/null); sed "s#}\$#,\"body\":\"$b\"}#" "$f" ;;
-  "release list")
-    f="$GH_STATE/list-$(echo "$4" | tr / _).json"; if [ -f "$f" ]; then cat "$f"; else echo "[]"; fi ;;
-  "release create")
-    tag="$3"; shift 3; assets=""
-    if [ -e "$GH_STATE/fail-$tag" ]; then echo "HTTP 502" >&2; exit 1; fi
-    prev=""; for a in "$@"; do [ "$prev" = "--notes-file" ] && cp "$a" "$GH_STATE/$tag.body"; prev="$a"; done
-    while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do assets="$assets${assets:+,}{\"name\":\"$(basename "$1")\"}"; shift; done
-    pre=false; for a in "$@"; do [ "$a" = "--prerelease" ] && pre=true; done
-    echo "{\"isPrerelease\":$pre,\"isDraft\":false,\"assets\":[$assets],\"url\":\"https://x/$tag\"}" > "$GH_STATE/$tag.json" ;;
-  "release edit")
-    tag="$3"; shift 3; new="$tag"; pre=""; notes=""
-    if [ -e "$GH_STATE/fail-edit" ]; then echo "HTTP 502" >&2; exit 1; fi
-    while [ $# -gt 0 ]; do
-      case "$1" in --tag) new="$2"; shift ;; --notes-file) notes="$2"; shift ;; --prerelease=false) pre=false ;; --prerelease) pre=true ;; esac; shift
-    done
-    j=$(cat "$GH_STATE/$tag.json")
-    [ -n "$pre" ] && j=$(echo "$j" | sed -E "s/\"isPrerelease\":(true|false)/\"isPrerelease\":$pre/")
-    echo "$j" | sed "s#https://x/$tag#https://x/$new#" > "$GH_STATE/$new.json"
-    [ -n "$notes" ] && cp "$notes" "$GH_STATE/$new.body"
-    [ "$new" != "$tag" ] && rm "$GH_STATE/$tag.json"; true ;;
-  "release upload") ;;
-  *) echo "fake gh: unsupported: $*" >&2; exit 2 ;;
-esac
-"#;
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
 
 struct World {
     tmp: tempfile::TempDir,

@@ -350,7 +350,7 @@ pub enum BuildStep {
     },
     /// Gone: a workflow GitHub started on the -pre tag's push, publishing by
     /// itself. It still loads, so that everything but a build works on such a
-    /// project; a build refuses it (`Config::require_buildable`).
+    /// project; a build refuses it (`Config::unbuildable`).
     GithubTagPush {
         workflow: String,
         reruns: Option<u32>,
@@ -557,6 +557,15 @@ impl Config {
     /// Whether a release may run from `branch` under `branching: trunk`.
     pub fn is_trunk_release_branch(&self, branch: &str) -> bool {
         branch == self.main_branch || self.maintenance_branches.iter().any(|p| glob_match(p, branch))
+    }
+
+    /// Whether releases are made from `branch` under `branching`: a dev branch
+    /// (not main), or under trunk main or a maintenance branch.
+    pub fn releases_from(&self, branch: &str) -> bool {
+        match self.branching {
+            Branching::Dev => branch != self.main_branch,
+            Branching::Trunk => self.is_trunk_release_branch(branch),
+        }
     }
 
     pub fn title(&self, version: &str) -> String {

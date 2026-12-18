@@ -8,10 +8,10 @@
 use crate::changelog;
 use crate::config::Branching;
 use crate::ctx::Ctx;
-use crate::git::{self, StashGuard};
+use crate::git::{self, StashGuard, Tags};
 use crate::project_list;
 use crate::sh;
-use crate::state::Phase;
+use crate::state::{Phase, bump_subject};
 use crate::version::{self, VersionFile};
 use anyhow::{Result, bail};
 
@@ -19,7 +19,8 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     if ctx.cfg.branching == Branching::Trunk {
         return run_trunk(ctx, version_override);
     }
-    if version_override.is_none() && !released(ctx)? {
+    let tags = ctx.project().remote_tags()?;
+    if version_override.is_none() && !released(ctx, &tags)? {
         return Ok(());
     }
     let main = ctx.cfg.main_branch.as_str();
@@ -34,19 +35,20 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     let current = vf.read_text(&sh::capture("git", &["show", &on_main])?)?;
     let next = next_version(ctx, &current, version_override)?;
     let branch = ctx.cfg.next.branch.replace("{version}", &next);
+    let on_origin = git::branch_exists_remote(&branch);
     // Only here, not on origin: a --next that stopped halfway. For a person to look at.
-    if version_override.is_none() && git::branch_exists_remote(&branch) {
+    if version_override.is_none() && on_origin {
         println!("{} {next} is started already, on branch '{branch}'; nothing to do:  git checkout {branch}", ctx.cfg.name);
         return Ok(());
     }
     if git::branch_exists_local(&branch) {
         bail!("branch '{branch}' already exists locally.");
     }
-    if git::branch_exists_remote(&branch) {
+    if on_origin {
         bail!("branch '{branch}' already exists on origin.");
     }
 
-    let left_behind = left_behind(ctx)?;
+    let left_behind = left_behind(ctx, &tags)?;
     let _stash = StashGuard::acquire(ctx)?;
     git::require_clean_index()?;
     git::checkout_main_ff(ctx)?;
@@ -54,7 +56,7 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     println!("Starting {next} on branch {branch} (from {main} @ {current})…");
     ctx.run("git", &["checkout", "-b", &branch])?;
 
-    commit_bump(ctx, &vf, &current, &next, &format!("Bump version to {next}"))?;
+    commit_bump(ctx, &vf, &current, &next, &bump_subject(None, &next))?;
     ctx.run("git", &["push", "-u", "origin", &branch])?;
     project_list::record_branch(ctx, &ctx.root, &branch);
 
@@ -76,13 +78,13 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
 
 /// The commits on this branch after the state that was released, which a new
 /// branch cut from main does not have: "<commit>..<branch>".
-fn left_behind(ctx: &Ctx) -> Result<Option<String>> {
+fn left_behind(ctx: &Ctx, tags: &Tags) -> Result<Option<String>> {
     let branch = git::current_branch()?;
-    if branch == ctx.cfg.main_branch || branch == "HEAD" || !ctx.project().remote_tags()?.contains(&ctx.tag) {
+    if branch == ctx.cfg.main_branch || branch == "HEAD" || !tags.contains_key(&ctx.tag) {
         return Ok(None);
     }
     ctx.project().fetch_tag(&ctx.tag)?;
-    let released = sh::capture("git", &["rev-parse", &format!("{}^{{tree}}", ctx.tag)])?;
+    let released = git::tree(&ctx.tag)?;
     let log = sh::capture("git", &["log", "--first-parent", "-n", "500", "--format=%H %T"])?;
     let base = log.lines().filter_map(|l| l.split_once(' ')).position(|(_, t)| t == released);
     Ok(base.filter(|n| *n > 0).and_then(|n| log.lines().nth(n)).map(|l| format!("{}..{branch}", git::short(l))))
@@ -90,9 +92,8 @@ fn left_behind(ctx: &Ctx) -> Result<Option<String>> {
 
 /// Whether the current version is released, so that a next one can start;
 /// says so when it is not. An interrupted `--release` is an error.
-fn released(ctx: &Ctx) -> Result<bool> {
-    let p = ctx.project();
-    let phase = p.phase(&p.remote_tags()?)?;
+fn released(ctx: &Ctx, tags: &Tags) -> Result<bool> {
+    let phase = ctx.project().phase(tags)?;
     super::refuse_promoting(ctx, phase)?;
     if phase == Phase::Released {
         return Ok(true);
@@ -135,7 +136,7 @@ fn commit_bump(ctx: &Ctx, vf: &VersionFile, current: &str, next: &str, msg: &str
 fn run_trunk(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     let branch = git::current_branch()?;
     git::require_release_branch(ctx, &branch, "--next")?;
-    if version_override.is_none() && !released(ctx)? {
+    if version_override.is_none() && !released(ctx, &ctx.project().remote_tags()?)? {
         return Ok(());
     }
     let _stash = StashGuard::acquire(ctx)?;
@@ -150,7 +151,7 @@ fn run_trunk(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     let next = next_version(ctx, &current, version_override)?;
     println!("Starting {next} on {branch} (after {current})…");
     // Several products share this branch: the message names the product.
-    commit_bump(ctx, &vf, &current, &next, &format!("Bump {} version to {next}", ctx.cfg.name))?;
+    commit_bump(ctx, &vf, &current, &next, &bump_subject(Some(&ctx.cfg.name), &next))?;
     ctx.run("git", &["push"])?;
     if ctx.dry_run {
         println!("Done.  [dry-run] No changes made.");

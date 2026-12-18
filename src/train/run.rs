@@ -2,10 +2,10 @@
 
 use super::facts::{self, Facts};
 use super::file::{Member, Train};
-use super::plan::{self, Action, Mode, Plan, Selection, Step};
+use super::plan::{self, Action, Mode, Plan, Step};
 use crate::state::{Phase, Pre};
 use crate::ui::Ui;
-use crate::{gh, git, sh};
+use crate::{gh, sh};
 use anyhow::{Context, Result, bail};
 
 /// One line on the state of a member's version.
@@ -14,8 +14,7 @@ fn describe(f: &Facts) -> String {
         return "no release of its own".into();
     };
     let state = match v.phase {
-        Phase::Released if v.late.is_empty() => format!("released ({})", v.tag),
-        Phase::Released => format!("released ({}); {} file(s) changed since, in no version yet", v.tag, v.late.len()),
+        Phase::Released => "released".into(),
         Phase::Promoting => format!("its release was interrupted ({} is there)", v.tag),
         Phase::Empty if v.commits > 0 => format!("not released, no release notes yet; {} commit(s) since the last release", v.commits),
         Phase::Empty => "not released, nothing in it yet".into(),
@@ -49,10 +48,10 @@ pub fn run(train: &Train, ui: &Ui, mode: Mode) -> Result<()> {
     gh::require_login()?;
     train.print_file();
     let facts = facts::collect(&train.members)?;
-    let plan = plan::plan(&facts, mode, &Selection { order: &train.order, picked: &train.picked, pin_only: &train.pin_only });
+    let plan = plan::plan(&facts, mode, &train.selection());
     print_plan(&facts, &plan, mode);
     if !plan.problems.is_empty() {
-        let list: Vec<String> = plan.problems.iter().map(|p| format!("  {p}")).collect();
+        let list: Vec<String> = plan.problem_lines(&facts).iter().map(|p| format!("  {p}")).collect();
         bail!("the train does not start; nothing was changed:\n{}", list.join("\n"));
     }
     if ui.dry_run {
@@ -222,28 +221,6 @@ pub fn next(train: &Train, ui: &Ui) -> Result<()> {
     for &i in &start {
         println!("\n=== {} ===", facts[i].name);
         release(&train.members[i], &["--next"], ui)?;
-    }
-    Ok(())
-}
-
-/// Every problem that keeps the members `picked` from `level`, as one error
-/// listing them all. Products in one repository are checked once.
-pub(super) fn check_members(members: &[Member], picked: &[usize], level: git::Strictness, what: &str) -> Result<()> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut problems = Vec::new();
-    for &i in picked {
-        let m = &members[i];
-        let top = sh::capture("git", &["-C", sh::path_str(&m.root)?, "rev-parse", "--show-toplevel"])?;
-        if seen.contains(&top) {
-            continue;
-        }
-        seen.push(top.clone());
-        for p in git::checkout_problems(std::path::Path::new(&top), level)? {
-            problems.push(format!("  {}: {p}", m.name));
-        }
-    }
-    if !problems.is_empty() {
-        bail!("{what}:\n{}", problems.join("\n"));
     }
     Ok(())
 }

@@ -1,8 +1,9 @@
 //! The train file: its members, read from their repositories, their order and
 //! the selection of some of them.
 
+use super::plan::Selection;
 use crate::config::{Config, PinCfg};
-use crate::sh;
+use crate::{git, sh};
 use crate::state::Project;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -13,30 +14,30 @@ pub const FILE_NAME: &str = "release-train.yaml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct TrainFile {
+struct TrainFile {
     /// Names for sets of members, usable wherever a member name is
     /// (`--only`, `--skip`, `--pin-only`).
     #[serde(default)]
-    pub(super) groups: BTreeMap<String, Vec<String>>,
-    pub(super) members: Vec<MemberCfg>,
+    groups: BTreeMap<String, Vec<String>>,
+    members: Vec<MemberCfg>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct MemberCfg {
-    pub(super) name: String,
+struct MemberCfg {
+    name: String,
     /// Relative to the train file.
-    pub(super) path: PathBuf,
+    path: PathBuf,
     /// false: no release of its own (a website): its pins only, from here;
     /// `run` shows its re-pins and leaves them to the member's own procedure.
     #[serde(default = "yes")]
-    pub(super) release: bool,
+    release: bool,
     /// The pins of a member without a release.yaml.
     #[serde(default)]
-    pub(super) pins: Vec<PinCfg>,
+    pins: Vec<PinCfg>,
 }
 
-pub(super) fn yes() -> bool {
+fn yes() -> bool {
     true
 }
 
@@ -44,15 +45,29 @@ pub(super) fn yes() -> bool {
 pub struct Member {
     pub(super) name: String,
     pub(super) root: PathBuf,
+    /// Its repository's top.
+    pub(super) top: String,
     /// `owner/repo` of its origin (or the URL of an origin elsewhere).
     pub(super) repo: String,
-    pub(super) tag_prefix: String,
     /// None for a member without a release of its own.
     pub(super) cfg: Option<Config>,
     pub(super) pins: Vec<PinCfg>,
 }
 
 impl Member {
+    /// `own_pins`: those of a member without a `cfg`, which has its own.
+    pub(super) fn new(name: String, root: PathBuf, cfg: Option<Config>, own_pins: Vec<PinCfg>) -> Result<Member> {
+        let url = git::capture_in(&root, &["remote", "get-url", "origin"])?;
+        Ok(Member {
+            name,
+            top: git::toplevel(&root)?,
+            repo: repo_of(&url).unwrap_or(url),
+            pins: cfg.as_ref().map_or(own_pins, |c| c.pins.clone()),
+            cfg,
+            root,
+        })
+    }
+
     /// None for a member without a release of its own.
     pub(super) fn project(&self) -> Option<Project<'_>> {
         self.cfg.as_ref().map(|cfg| Project { root: &self.root, cfg })
@@ -60,7 +75,7 @@ impl Member {
 }
 
 /// `owner/repo` of a GitHub remote URL.
-pub(super) fn repo_of(url: &str) -> Option<String> {
+fn repo_of(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("git@github.com:")
         .or_else(|| url.strip_prefix("https://github.com/"))
@@ -149,10 +164,15 @@ pub struct Train {
 impl Train {
     pub fn load(file: &Path, sel: &Select) -> Result<Train> {
         let (members, groups) = load_all(file)?;
-        let picked = select(&members, &groups, file, sel.from.as_deref(), &sel.only, &sel.skip)?;
+        let order = order(&members)?;
+        let picked = select(&members, &groups, file, &order, sel)?;
         let names = expand(&sel.pin_only, &members, &groups, file)?;
         let pin_only = (0..members.len()).filter(|&i| names.contains(&members[i].name)).collect();
-        Ok(Train { file: file.to_path_buf(), order: order(&members)?, picked, pin_only, members })
+        Ok(Train { file: file.to_path_buf(), order, picked, pin_only, members })
+    }
+
+    pub(super) fn selection(&self) -> Selection<'_> {
+        Selection { order: &self.order, picked: &self.picked, pin_only: &self.pin_only }
     }
 
     pub(super) fn print_file(&self) {
@@ -174,10 +194,10 @@ impl Train {
     }
 }
 
-/// The members and the groups (each checked to name members only).
-pub(super) type Groups = BTreeMap<String, Vec<String>>;
+type Groups = BTreeMap<String, Vec<String>>;
 
-pub(super) fn load_all(file: &Path) -> Result<(Vec<Member>, Groups)> {
+/// The members and the groups (each checked to name members only).
+fn load_all(file: &Path) -> Result<(Vec<Member>, Groups)> {
     let train = read(file)?;
     let base = file
         .parent()
@@ -189,24 +209,14 @@ pub(super) fn load_all(file: &Path) -> Result<(Vec<Member>, Groups)> {
             bail!("{}: member `{}` twice", file.display(), m.name);
         }
         let dir = base.join(&m.path);
-        let dir_s = sh::path_str(&dir)?;
-        let top = sh::capture("git", &["-C", dir_s, "rev-parse", "--show-toplevel"]).with_context(
-            || {
-                format!(
-                    "member {}: {} is not in a git repository",
-                    m.name,
-                    dir.display()
-                )
-            },
-        )?;
+        let top = git::toplevel(&dir)
+            .with_context(|| format!("member {}: {} is not in a git repository", m.name, dir.display()))?;
         let has_cfg = dir.join(crate::config::FILE_NAME).is_file();
         let root = if has_cfg {
             std::fs::canonicalize(&dir)?
         } else {
             PathBuf::from(top)
         };
-        let url = sh::capture("git", &["-C", dir_s, "remote", "get-url", "origin"])?;
-        let repo = repo_of(&url).unwrap_or(url);
         if m.release && !m.pins.is_empty() {
             bail!(
                 "member {}: its pins belong into its release.yaml (pins here are for `release: false`)",
@@ -221,18 +231,7 @@ pub(super) fn load_all(file: &Path) -> Result<(Vec<Member>, Groups)> {
         for p in &m.pins {
             p.validate()?;
         }
-        let (tag_prefix, pins) = match &cfg {
-            Some(c) => (c.tag_prefix.clone(), c.pins.clone()),
-            None => (String::new(), m.pins),
-        };
-        members.push(Member {
-            name: m.name,
-            root,
-            repo,
-            tag_prefix,
-            cfg,
-            pins,
-        });
+        members.push(Member::new(m.name, root, cfg, m.pins)?);
     }
     for (g, names) in &train.groups {
         if members.iter().any(|m| &m.name == g) {
@@ -248,7 +247,7 @@ pub(super) fn load_all(file: &Path) -> Result<(Vec<Member>, Groups)> {
 }
 
 /// Member and group names as member names; an unknown name is an error.
-pub(super) fn expand(names: &[String], members: &[Member], groups: &Groups, file: &Path) -> Result<Vec<String>> {
+fn expand(names: &[String], members: &[Member], groups: &Groups, file: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for n in names {
         if let Some(g) = groups.get(n) {
@@ -265,8 +264,7 @@ pub(super) fn expand(names: &[String], members: &[Member], groups: &Groups, file
 /// The index of the member a pin points at, if it is in the train.
 pub(super) fn upstream_of(members: &[Member], pin: &PinCfg) -> Option<usize> {
     members.iter().position(|m| {
-        m.cfg.is_some()
-            && m.tag_prefix == pin.tag_prefix
+        m.cfg.as_ref().is_some_and(|c| c.tag_prefix == pin.tag_prefix)
             && (m.repo.eq_ignore_ascii_case(&pin.repo)
                 || pin.remote.as_deref() == Some(m.repo.as_str()))
     })
@@ -274,7 +272,7 @@ pub(super) fn upstream_of(members: &[Member], pin: &PinCfg) -> Option<usize> {
 
 /// The members in the order of their pins (upstreams first), keeping the
 /// file's order among independent ones.
-pub(super) fn order(members: &[Member]) -> Result<Vec<usize>> {
+fn order(members: &[Member]) -> Result<Vec<usize>> {
     let deps: Vec<Vec<usize>> = members
         .iter()
         .map(|m| {
@@ -302,26 +300,19 @@ pub(super) fn order(members: &[Member]) -> Result<Vec<usize>> {
     Ok(done)
 }
 
-/// The members to work on, in train order: from `from` on, `only` (if
-/// given) and not `skip`, as member names (groups expanded).
-pub(super) fn select(
-    members: &[Member],
-    groups: &Groups,
-    file: &Path,
-    from: Option<&str>,
-    only: &[String],
-    skip: &[String],
-) -> Result<Vec<usize>> {
-    let only = expand(only, members, groups, file)?;
-    let skip = expand(skip, members, groups, file)?;
-    if let Some(f) = from
-        && !members.iter().any(|m| m.name == f)
-    {
-        bail!("no member `{f}` in {}", file.display());
-    }
-    let ordered = order(members)?;
-    let start = from.map_or(0, |f| ordered.iter().position(|&i| members[i].name == f).unwrap_or(0));
-    Ok(ordered[start..]
+/// The members `sel` works on, in train order: from `from` on, `only` (if
+/// given) and not `skip`.
+fn select(members: &[Member], groups: &Groups, file: &Path, order: &[usize], sel: &Select) -> Result<Vec<usize>> {
+    let only = expand(&sel.only, members, groups, file)?;
+    let skip = expand(&sel.skip, members, groups, file)?;
+    let start = match &sel.from {
+        Some(f) => order
+            .iter()
+            .position(|&i| members[i].name == *f)
+            .with_context(|| format!("no member `{f}` in {}", file.display()))?,
+        None => 0,
+    };
+    Ok(order[start..]
         .iter()
         .copied()
         .filter(|&i| (only.is_empty() || only.contains(&members[i].name)) && !skip.contains(&members[i].name))

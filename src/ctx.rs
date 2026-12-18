@@ -39,9 +39,10 @@ impl Deref for Ctx {
 
 impl Ctx {
     pub fn new(cfg: Config, root: PathBuf, version: String, ui: Ui) -> Self {
+        let tag = Project { root: &root, cfg: &cfg }.tag(&version);
         Self {
-            tag: format!("{}v{version}", cfg.tag_prefix),
-            pre_tag: format!("{}v{version}-pre", cfg.tag_prefix),
+            pre_tag: crate::pins::pre_tag(&tag),
+            tag,
             cfg,
             root,
             version,

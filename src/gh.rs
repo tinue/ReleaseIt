@@ -152,11 +152,17 @@ fn pause(secs: u64) {
 /// The newest run of `workflow` dispatched at `tag` for commit `sha`, if
 /// GitHub has one: looked for again for a while, as it lists a run late.
 pub fn existing_run(workflow: &str, tag: &str, sha: &str) -> Option<u64> {
-    for i in 0..EXISTING_RUN_TRIES {
+    poll_run(workflow, sha, EXISTING_RUN_TRIES, 5, |r| r.head_branch == tag)
+}
+
+/// The newest dispatched run of `workflow` for commit `sha` that is `wanted`,
+/// looked for `tries` times, every `secs` seconds.
+fn poll_run(workflow: &str, sha: &str, tries: u32, secs: u64, wanted: impl Fn(&Run) -> bool) -> Option<u64> {
+    for i in 0..tries {
         if i > 0 {
-            pause(5);
+            pause(secs);
         }
-        let newest = runs_of(workflow, sha).into_iter().filter(|r| r.head_branch == tag).max_by(|a, b| a.created_at.cmp(&b.created_at));
+        let newest = runs_of(workflow, sha).into_iter().filter(|r| wanted(r)).max_by(|a, b| a.created_at.cmp(&b.created_at));
         if let Some(r) = newest {
             return Some(r.database_id);
         }
@@ -214,15 +220,8 @@ fn rerun_failed(id: &str) -> Result<()> {
 /// Polls up to `FIND_RUN_TRIES` times, since a run can take a while to be
 /// listed. Used when the dispatch reported no run.
 pub fn find_run(workflow: &str, sha: &str, since: &str) -> Result<u64> {
-    for _ in 0..FIND_RUN_TRIES {
-        let newest = runs_of(workflow, sha)
-            .into_iter()
-            .filter(|r| r.created_at.as_str() >= since)
-            .max_by(|a, b| a.created_at.cmp(&b.created_at));
-        if let Some(r) = newest {
-            return Ok(r.database_id);
-        }
-        pause(2);
+    if let Some(id) = poll_run(workflow, sha, FIND_RUN_TRIES, 2, |r| r.created_at.as_str() >= since) {
+        return Ok(id);
     }
     bail!(
         "no {workflow} run for commit {} appeared within {} minutes.\n  Check manually:  gh run list --workflow={workflow}",

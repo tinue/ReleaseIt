@@ -4,13 +4,13 @@
 //! `plan` that `release train` starts from. Changes nothing.
 
 use super::facts::{self, Facts, Pin, Version};
-use super::file::{Member, Select, Train, find_if_any, repo_of};
-use super::plan::{Mode, Plan, Selection, newer, number, plan};
+use super::file::{Member, Select, Train, find_if_any};
+use super::plan::{Mode, Plan, newer, number, plan};
 use crate::config::Config;
 use crate::git::Strictness;
 use crate::pins::{self, is_pre};
 use crate::state::{Phase, Pre};
-use crate::{gh, sh};
+use crate::gh;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
@@ -25,15 +25,7 @@ pub fn status_one(root: &Path) -> Result<bool> {
         Some(members) => members,
         None => {
             let cfg = Config::load(&here)?;
-            let url = sh::capture("git", &["-C", sh::path_str(&here)?, "remote", "get-url", "origin"])?;
-            vec![Member {
-                name: cfg.name.clone(),
-                root: here,
-                repo: repo_of(&url).unwrap_or(url),
-                tag_prefix: cfg.tag_prefix.clone(),
-                pins: cfg.pins.clone(),
-                cfg: Some(cfg),
-            }]
+            vec![Member::new(cfg.name.clone(), here, Some(cfg), vec![])?]
         }
     };
     let facts = facts::collect(&members)?;
@@ -50,7 +42,7 @@ pub fn status(train: &Train) -> Result<bool> {
     train.print_file();
     let facts = facts::collect(&train.members)?;
     let report = Report { facts: &facts, outside: outside(&train.members, &facts)? };
-    let plan = plan(&facts, Mode::Pre, &Selection { order: &train.order, picked: &train.order, pin_only: &[] });
+    let plan = plan(&facts, Mode::Pre, &train.selection());
     let (ok, text) = report.train(&train.order, &plan);
     println!("{text}");
     for &i in &train.order {
@@ -59,19 +51,19 @@ pub fn status(train: &Train) -> Result<bool> {
     Ok(ok)
 }
 
-/// The pins to projects whose checkouts are not known, by member and pin, as
-/// GitHub has their releases.
-type Outside = HashMap<(usize, usize), pins::Status>;
+/// The newest releases, by GitHub, of the projects whose checkouts are not
+/// known, by the member and the pin that points at them.
+type Outside = HashMap<(usize, usize), Option<String>>;
 
 fn outside(members: &[Member], facts: &[Facts]) -> Result<Outside> {
     std::thread::scope(|s| {
         let mut threads = Vec::new();
         for (i, (m, f)) in members.iter().zip(facts).enumerate() {
             for (k, cfg) in m.pins.iter().enumerate().filter(|(k, _)| f.pins[*k].up.is_none()) {
-                threads.push(((i, k), s.spawn(|| pins::status(&m.root, cfg))));
+                threads.push(((i, k), s.spawn(|| pins::upstream(cfg))));
             }
         }
-        threads.into_iter().map(|(at, t)| Ok((at, t.join().expect("reading a pin")?))).collect()
+        threads.into_iter().map(|(at, t)| Ok((at, t.join().expect("reading a pin")?.final_tag))).collect()
     })
 }
 
@@ -140,7 +132,7 @@ impl Report<'_> {
         match state(v) {
             State::Interrupted => return Some((Need::Finish, format!("the release of {} was interrupted", v.version))),
             State::OutOfSync(causes) => return Some((need, causes.join(", "))),
-            State::Unfinished => return Some((need, format!("the build of {}-pre is not finished", v.tag))),
+            State::Unfinished => return Some((need, format!("the build of {} is not finished", v.pre_tag()))),
             State::NoPre => return Some((need, format!("{} has no pre-release yet", v.version))),
             State::Released | State::Finished | State::Empty => {}
         }
@@ -167,7 +159,7 @@ impl Report<'_> {
     fn verdict(&self, i: usize, k: usize) -> Verdict {
         let pin = &self.facts[i].pins[k];
         let Some(up) = pin.up else {
-            return self.outside.get(&(i, k)).map_or(Verdict::Ok, |s| by_releases(pin, s));
+            return self.outside.get(&(i, k)).map_or(Verdict::Ok, |t| by_releases(pin, t.as_deref()));
         };
         let Some(u) = &self.facts[up].version else { return Verdict::Ok };
         let offered = if self.facts[i].version.is_none() {
@@ -177,7 +169,7 @@ impl Report<'_> {
             if let Some((need, why)) = self.needs(up) {
                 return Verdict::Waits(need, why);
             }
-            if u.phase == Phase::Open { Some(format!("{}-pre", u.tag)) } else { u.last_final.clone() }
+            if u.phase == Phase::Open { Some(u.pre_tag()) } else { u.last_final.clone() }
         };
         match offered {
             Some(t) if newer(pin, &t) => Verdict::Repin(t),
@@ -290,13 +282,12 @@ impl Report<'_> {
 
     /// Whether the train is in order, and the lines that say so.
     fn train(&self, order: &[usize], plan: &Plan) -> (bool, String) {
-        let mut problems = plan.problems.clone();
+        let mut problems = plan.problem_lines(self.facts);
         for &i in order {
             let f = &self.facts[i];
-            let named = |list: &[String]| list.iter().any(|p| p.starts_with(&format!("{}: ", f.name)));
             if let Some(v) = &f.version
                 && let (false, why) = next(v, f.git.branch.as_deref())
-                && !named(&plan.problems)
+                && !plan.problems.iter().any(|(m, _)| *m == i)
             {
                 problems.push(format!("{}: {why}", f.name));
             }
@@ -336,12 +327,12 @@ impl Report<'_> {
     }
 }
 
-/// A pin to a project whose checkout is not known.
-fn by_releases(pin: &Pin, s: &pins::Status) -> Verdict {
-    match &s.upstream.final_tag {
-        Some(t) if newer(pin, t) => Verdict::Repin(t.clone()),
-        _ if !s.exists => Verdict::Gone,
-        _ if s.moved => Verdict::Repin(pin.tag.clone()),
+/// A pin to a project whose checkout is not known; `last`: its last release.
+fn by_releases(pin: &Pin, last: Option<&str>) -> Verdict {
+    match last {
+        Some(t) if newer(pin, t) => Verdict::Repin(t.to_string()),
+        _ if !pin.exists => Verdict::Gone,
+        _ if pin.moved => Verdict::Repin(pin.tag.clone()),
         _ if is_pre(&pin.tag) => Verdict::Release(format!("{} {}", pin.name, number(&pin.tag, &pin.prefix))),
         _ => Verdict::Ok,
     }
@@ -359,9 +350,11 @@ fn state(v: &Version) -> State {
     if !v.late.is_empty() {
         causes.push(format!("{} changed since {}", files(v.late.len()), v.tag));
     }
-    if v.phase == Phase::Open && matches!(v.pre, Pre::Outdated(_)) {
-        let what = v.since_pre.as_ref().filter(|f| !f.is_empty()).map_or("changed".into(), |f| format!("{} changed", files(f.len())));
-        causes.push(format!("{what} since {}-pre", v.tag));
+    if v.phase == Phase::Open
+        && let Pre::Outdated(changed) = &v.pre
+    {
+        let what = changed.as_ref().map_or("changed".into(), |f| format!("{} changed", files(f.len())));
+        causes.push(format!("{what} since {}", v.pre_tag()));
     }
     if !v.dirty.is_empty() {
         causes.push(format!("{} not committed", files(v.dirty.len())));
@@ -383,7 +376,7 @@ fn state(v: &Version) -> State {
 
 /// One line on the release state.
 fn describe(v: &Version) -> String {
-    let pre = format!("{} {}-pre", if v.dated { "release candidate" } else { "pre-release" }, v.tag);
+    let pre = format!("{} {}", if v.dated { "release candidate" } else { "pre-release" }, v.pre_tag());
     let last = v.last_final.as_ref().map_or("no release yet".to_string(), |t| format!("last release {t}"));
     match state(v) {
         State::Interrupted => format!("the release of {} was interrupted: release --release finishes it", v.version),
@@ -439,9 +432,9 @@ fn next(v: &Version, branch: Option<&str>) -> (bool, String) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::plan::Selection;
     use super::super::plan::tests::{candidates, chain, on, v, version};
     use super::*;
-    use crate::pins::{Status, Upstream};
 
     fn report(facts: &[Facts]) -> Report<'_> {
         Report { facts, outside: Outside::new() }
@@ -471,9 +464,9 @@ mod tests {
             (open(Pre::Unfinished(c())), "the build of pre-release v1.1.0-pre is not finished"),
             (open(Pre::Finished(c())), "pre-release v1.1.0-pre is current"),
             (Version { dated: true, ..open(Pre::Finished(c())) }, "release candidate v1.1.0-pre is current"),
-            (open(Pre::Outdated(c())), "not in sync: changed since v1.1.0-pre (on GitHub: pre-release v1.1.0-pre)"),
+            (open(Pre::Outdated(None)), "not in sync: changed since v1.1.0-pre (on GitHub: pre-release v1.1.0-pre)"),
             (
-                Version { since_pre: Some(some(3)), dirty: some(1), incoming: some(1), ..open(Pre::Outdated(c())) },
+                Version { dirty: some(1), incoming: some(1), ..open(Pre::Outdated(Some(some(3)))) },
                 "not in sync: 3 files changed since v1.1.0-pre, 1 file not committed, 1 file changed on origin, not pulled",
             ),
             (Version { dirty: some(1), ..open(Pre::Finished(c())) }, "not in sync: 1 file not committed (on GitHub: pre-release"),
@@ -545,20 +538,14 @@ mod tests {
 
     #[test]
     fn upstreams_known_by_their_releases_only() {
-        let pin = |tag: &str| Pin { name: "x".into(), repo: "me/x".into(), tag: tag.into(), exists: true, ..Pin::default() };
-        let s = |exists, moved| Status {
-            name: "x".into(),
-            pinned: String::new(),
-            upstream: Upstream { final_tag: Some("v1.0.0".into()), pre_tag: None },
-            exists,
-            moved,
-        };
-        assert_eq!(by_releases(&pin("v1.0.0"), &s(true, false)), Verdict::Ok);
-        assert_eq!(by_releases(&pin("v0.9.0"), &s(true, false)), Verdict::Repin("v1.0.0".into()));
-        assert_eq!(by_releases(&pin("v1.0.0-pre"), &s(false, false)), Verdict::Repin("v1.0.0".into()));
-        assert_eq!(by_releases(&pin("v1.1.0-pre"), &s(true, false)), Verdict::Release("x 1.1.0".into()));
-        assert_eq!(by_releases(&pin("v1.1.0-pre"), &s(true, true)), Verdict::Repin("v1.1.0-pre".into()));
-        assert_eq!(by_releases(&pin("v1.1.0"), &s(false, false)), Verdict::Gone);
+        let pin = |tag: &str, exists, moved| Pin { name: "x".into(), repo: "me/x".into(), tag: tag.into(), exists, moved, ..Pin::default() };
+        let verdict = |pin: Pin| by_releases(&pin, Some("v1.0.0"));
+        assert_eq!(verdict(pin("v1.0.0", true, false)), Verdict::Ok);
+        assert_eq!(verdict(pin("v0.9.0", true, false)), Verdict::Repin("v1.0.0".into()));
+        assert_eq!(verdict(pin("v1.0.0-pre", false, false)), Verdict::Repin("v1.0.0".into()));
+        assert_eq!(verdict(pin("v1.1.0-pre", true, false)), Verdict::Release("x 1.1.0".into()));
+        assert_eq!(verdict(pin("v1.1.0-pre", true, true)), Verdict::Repin("v1.1.0-pre".into()));
+        assert_eq!(verdict(pin("v1.1.0", false, false)), Verdict::Gone);
     }
 
     #[test]

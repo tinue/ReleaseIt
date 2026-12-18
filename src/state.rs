@@ -5,8 +5,9 @@
 
 use crate::changelog::{self, Audience};
 use crate::config::Config;
+use crate::git::{self, Tags};
 use crate::version::VersionFile;
-use crate::{gh, git, pins, sh};
+use crate::{gh, pins, sh};
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -25,14 +26,14 @@ pub enum Phase {
     Open,
 }
 
-/// The state of the current version's pre-release, with the commit its `-pre`
-/// tag names on origin.
+/// The state of the current version's pre-release; current ones with the commit
+/// the `-pre` tag names on origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pre {
     /// Origin has no `-pre` tag.
     None,
-    /// The project changed since the tag.
-    Outdated(String),
+    /// The project changed since the tag: these files (`files_since`).
+    Outdated(Option<Vec<String>>),
     /// The tag is current, but its build was not finished and published: the
     /// pre-release does not name the tag's commit as built.
     Unfinished(String),
@@ -49,7 +50,12 @@ pub struct Project<'a> {
 
 impl Project<'_> {
     fn git(&self, args: &[&str]) -> Result<String> {
-        sh::capture("git", &[&["-C", sh::path_str(self.root)?], args].concat())
+        git::capture_in(self.root, args)
+    }
+
+    /// The project's directory from its repository's top: "" or ending in "/".
+    fn own_dir(&self) -> Result<String> {
+        self.git(&["rev-parse", "--show-prefix"])
     }
 
     pub fn version(&self) -> Result<String> {
@@ -62,25 +68,13 @@ impl Project<'_> {
     }
 
     /// The project's release tags (final and `-pre`) on origin.
-    pub fn remote_tags(&self) -> Result<Vec<String>> {
-        let pattern = format!("refs/tags/{}v*", self.cfg.tag_prefix);
-        let out = self.git(&["ls-remote", "--tags", "origin", &pattern])?;
-        let mut tags: Vec<String> = out
-            .lines()
-            .filter_map(|l| l.split_once('\t'))
-            .map(|(_, r)| r.trim_start_matches("refs/tags/").trim_end_matches("^{}").to_string())
-            .collect();
-        tags.dedup();
-        Ok(tags)
+    pub fn remote_tags(&self) -> Result<Tags> {
+        git::remote_tags(self.root, "origin", &[&format!("refs/tags/{}v*", self.cfg.tag_prefix)])
     }
 
     /// The newest final release among `tags`.
-    pub fn last_final(&self, tags: &[String]) -> Option<String> {
-        tags.iter()
-            .filter(|t| !pins::is_pre(t))
-            .filter_map(|t| pins::version_of(t, &self.cfg.tag_prefix).map(|v| (v, t.clone())))
-            .max()
-            .map(|(_, t)| t)
+    pub fn last_final(&self, tags: &Tags) -> Option<String> {
+        pins::newest(tags.keys().map(String::as_str).filter(|t| !pins::is_pre(t)), &self.cfg.tag_prefix)
     }
 
     /// The release notes of its current version, as GitHub gets them. Empty
@@ -92,28 +86,30 @@ impl Project<'_> {
     }
 
     /// The state of the current version, given origin's `tags`.
-    pub fn phase(&self, tags: &[String]) -> Result<Phase> {
+    pub fn phase(&self, tags: &Tags) -> Result<Phase> {
         let tag = self.tag(&self.version()?);
-        if tags.contains(&tag) {
+        if tags.contains_key(&tag) {
             let done = gh::view_in(self.root, &tag)?.is_some_and(|r| !r.is_prerelease && !r.is_draft);
             return Ok(if done { Phase::Released } else { Phase::Promoting });
         }
         Ok(if self.notes()?.is_empty() { Phase::Empty } else { Phase::Open })
     }
 
-    /// The state of the current version's pre-release.
-    pub fn pre(&self) -> Result<Pre> {
-        let tag = format!("{}-pre", self.tag(&self.version()?));
-        let Some(commit) = git::remote_tag_commit_in(self.root, &tag)? else {
+    /// The state of the current version's pre-release, given origin's `tags`.
+    pub fn pre(&self, tags: &Tags) -> Result<Pre> {
+        let tag = pins::pre_tag(&self.tag(&self.version()?));
+        let Some(commit) = tags.get(&tag) else {
             return Ok(Pre::None);
         };
-        if !self.has_commit(&commit)? {
+        if !self.has_commit(commit)? {
             self.fetch_tag(&tag)?;
         }
-        if !self.files_since(&commit)?.is_some_and(|f| f.is_empty()) {
-            return Ok(Pre::Outdated(commit));
+        match self.files_since(commit)? {
+            Some(files) if files.is_empty() => {}
+            changed => return Ok(Pre::Outdated(changed)),
         }
         let built = gh::view_in(self.root, &tag)?.filter(|r| r.is_prerelease).and_then(|r| r.built_commit());
+        let commit = commit.clone();
         Ok(if built.is_some_and(|b| b == commit) { Pre::Finished(commit) } else { Pre::Unfinished(commit) })
     }
 
@@ -122,9 +118,8 @@ impl Project<'_> {
     /// commit to one leaves the others' builds current. None when the history
     /// was rewritten since, or a commit touches nothing at all (made to build
     /// again).
-    pub fn files_since(&self, commit: &str) -> Result<Option<Vec<String>>> {
-        let root = sh::path_str(self.root)?;
-        if !sh::succeeds("git", &["-C", root, "merge-base", "--is-ancestor", commit, "HEAD"]) {
+    fn files_since(&self, commit: &str) -> Result<Option<Vec<String>>> {
+        if !git::head_contains(self.root, commit)? {
             return Ok(None);
         }
         let log = self.git(&["log", "-m", "--first-parent", "--format=%x00", "--name-only", &format!("{commit}..HEAD"), "--", ":/"])?;
@@ -141,7 +136,7 @@ impl Project<'_> {
 
     /// `files` (from the repository's top) without other products'.
     fn without_others<'f>(&self, files: impl Iterator<Item = &'f str>) -> Result<Vec<String>> {
-        let own = self.git(&["rev-parse", "--show-prefix"])?;
+        let own = self.own_dir()?;
         let products = self.products()?;
         Ok(files.filter(|f| !f.is_empty() && !of_another(f, &own, &products)).map(String::from).collect())
     }
@@ -161,7 +156,7 @@ impl Project<'_> {
 
     /// `files` (from the top) in the project's own directory.
     pub fn in_own_dir(&self, files: Vec<String>) -> Result<Vec<String>> {
-        let own = self.git(&["rev-parse", "--show-prefix"])?;
+        let own = self.own_dir()?;
         Ok(files.into_iter().filter(|f| f.starts_with(&own)).collect())
     }
 
@@ -174,7 +169,7 @@ impl Project<'_> {
     /// How many files of the repository that belong to no product changed
     /// since the release `tag`: 0 in a repository that is one project.
     pub fn shared_since(&self, tag: &str) -> Result<usize> {
-        let own = self.git(&["rev-parse", "--show-prefix"])?;
+        let own = self.own_dir()?;
         if own.is_empty() {
             return Ok(0);
         }
@@ -184,10 +179,8 @@ impl Project<'_> {
 
     /// Whether the project's pins write all of `files` (from the top).
     pub fn all_pin_files(&self, files: &[String]) -> Result<bool> {
-        let own = self.git(&["rev-parse", "--show-prefix"])?;
-        let pins: Vec<String> =
-            self.cfg.pins.iter().flat_map(|p| &p.files).map(|f| pins::repo_path(&own, f)).collect();
-        Ok(files.iter().all(|f| pins.iter().any(|p| f == p || f.starts_with(&format!("{p}/")))))
+        let own = self.own_dir()?;
+        Ok(files.iter().all(|f| self.cfg.pins.iter().any(|p| pins::writes(p, &own, f))))
     }
 
     /// Bring origin's `tag` here: it may only be there.
@@ -235,7 +228,7 @@ impl Project<'_> {
 
     /// Why a version in `phase` has nothing to pre-release or release; None
     /// when it has.
-    pub fn nothing_to_release(&self, phase: Phase, tags: &[String]) -> Result<Option<String>> {
+    pub fn nothing_to_release(&self, phase: Phase, tags: &Tags) -> Result<Option<String>> {
         let (name, v) = (&self.cfg.name, self.version()?);
         Ok(match phase {
             Phase::Open | Phase::Promoting => None,
@@ -271,8 +264,22 @@ fn of_another(file: &str, own: &str, products: &[String]) -> bool {
     products.iter().filter(|d| file.starts_with(d.as_str())).max_by_key(|d| d.len()).is_some_and(|d| !d.is_empty() && d != own)
 }
 
+/// The subjects of the commits ReleaseIt makes, which `is_bookkeeping` knows.
+/// `product`: named where several share the branch.
+pub fn bump_subject(product: Option<&str>, next: &str) -> String {
+    format!("Bump {}version to {next}", product.map(|p| format!("{p} ")).unwrap_or_default())
+}
+
+pub fn date_subject(version: &str, date: &str) -> String {
+    format!("Set {version} release date to {date}")
+}
+
+pub fn reopen_subject(version: &str) -> String {
+    format!("Reopen {version} CHANGELOG entry")
+}
+
 /// A commit ReleaseIt makes on its own (`--next`, `--rc`, `--reopen`).
-pub fn is_bookkeeping(subject: &str) -> bool {
+fn is_bookkeeping(subject: &str) -> bool {
     (subject.starts_with("Bump ") && subject.contains("version to "))
         || (subject.starts_with("Set ") && subject.contains(" release date to "))
         || (subject.starts_with("Reopen ") && subject.ends_with(" CHANGELOG entry"))
@@ -281,6 +288,19 @@ pub fn is_bookkeeping(subject: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_commits_are_known() {
+        for s in [
+            bump_subject(None, "1.1.0"),
+            bump_subject(Some("Calc-U-1600"), "1.1.0"),
+            date_subject("1.1.0", "2026-12-18"),
+            reopen_subject("1.1.0"),
+        ] {
+            assert!(is_bookkeeping(&s), "{s}");
+        }
+        assert!(!is_bookkeeping("Fix the version check"));
+    }
 
     #[test]
     fn files_of_other_products() {

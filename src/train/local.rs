@@ -2,8 +2,7 @@
 
 use super::facts;
 use super::file::{Select, Train, find, upstream_of};
-use super::plan::{Mode, Selection, plan};
-use super::run::check_members;
+use super::plan::{Mode, plan};
 use crate::config::Config;
 use crate::git::{self, Strictness};
 use crate::sh;
@@ -109,10 +108,9 @@ fn build(root: &Path, steps: &[String], ui: &Ui) -> Result<()> {
 
 /// "a3a22f6 clean" of the checkout at `root`.
 fn checkout(root: &Path) -> Result<String> {
-    let root = sh::path_str(root)?;
-    let head = sh::capture("git", &["-C", root, "rev-parse", "HEAD"])?;
-    let dirty = !sh::capture("git", &["-C", root, "status", "--porcelain"])?.is_empty();
-    Ok(format!("{} {}", git::short(&head), if dirty { "dirty" } else { "clean" }))
+    let head = git::capture_in(root, &["rev-parse", "HEAD"])?;
+    let clean = git::checkout(root, Strictness::Clean)?.dirty.is_empty();
+    Ok(format!("{} {}", git::short(&head), if clean { "clean" } else { "dirty" }))
 }
 
 fn wanted(level: Strictness) -> &'static str {
@@ -121,8 +119,27 @@ fn wanted(level: Strictness) -> &'static str {
 
 fn require(train: &Train, level: Strictness) -> Result<()> {
     if level > Strictness::None {
-        check_members(&train.members, &train.picked, level, &format!("not {}", wanted(level)))?;
+        check_members(train, level)?;
         println!("The checkouts are {}.", wanted(level));
+    }
+    Ok(())
+}
+
+/// Every problem that keeps the picked members from `level`, as one error
+/// listing them all. Products in one repository are checked once.
+fn check_members(train: &Train, level: Strictness) -> Result<()> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut problems = Vec::new();
+    for &i in &train.picked {
+        let m = &train.members[i];
+        if seen.contains(&m.top.as_str()) {
+            continue;
+        }
+        seen.push(&m.top);
+        problems.extend(git::checkout_problems(Path::new(&m.top), level)?.iter().map(|p| format!("  {}: {p}", m.name)));
+    }
+    if !problems.is_empty() {
+        bail!("not {}:\n{}", wanted(level), problems.join("\n"));
     }
     Ok(())
 }
@@ -138,6 +155,5 @@ fn require_one(root: &Path, name: &str, level: Strictness) -> Result<()> {
 /// The members a pre-release train would stop for, as they have no version.
 fn without_version(train: &Train) -> Result<Vec<String>> {
     let facts = facts::collect(&train.members)?;
-    let sel = Selection { order: &train.order, picked: &train.picked, pin_only: &[] };
-    Ok(plan(&facts, Mode::Pre, &sel).no_version.iter().map(|&i| facts[i].name.clone()).collect())
+    Ok(plan(&facts, Mode::Pre, &train.selection()).no_version.iter().map(|&i| facts[i].name.clone()).collect())
 }

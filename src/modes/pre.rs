@@ -11,7 +11,7 @@ use crate::changelog;
 use crate::config::{Branching, BuildStep};
 use crate::ctx::Ctx;
 use crate::git::{self, StashGuard};
-use crate::state::Pre;
+use crate::state::{Pre, date_subject};
 use crate::ui;
 use crate::{appstore, gh, install, sh};
 use anyhow::{Context, Result, bail};
@@ -37,7 +37,7 @@ pub fn run(ctx: &Ctx, rc: bool, pre_pins: bool) -> Result<()> {
     // --rc on an open entry makes a new commit: whatever was built is not it.
     let open = changelog::is_open(&ctx.changelog_text()?, &ctx.version, &ctx.cfg.changelog.wip_marker);
     if !(rc && open) {
-        match project.pre()? {
+        match project.pre(&tags)? {
             Pre::Finished(commit) => {
                 println!(
                     "{} {} is pre-released as it is ({} at {}); nothing to do. To build it again, commit something first.",
@@ -120,16 +120,20 @@ fn builds_locally(ctx: &Ctx) -> bool {
     !ctx.cfg.release.extra_assets.is_empty() || ctx.cfg.build.iter().any(|s| s.ci().is_none())
 }
 
+/// What is built here is built from a clean checkout; CI needs none.
+fn stash_for_local_build(ctx: &Ctx) -> Result<Option<StashGuard>> {
+    if !builds_locally(ctx) {
+        return Ok(None);
+    }
+    let stash = StashGuard::acquire(ctx)?;
+    git::require_clean_index()?;
+    Ok(Some(stash))
+}
+
 /// Finish the pre-release at `commit` an earlier `release` began: the tag is
 /// not moved and the checks, which it passed, don't run again.
 fn resume(ctx: &Ctx, commit: &str) -> Result<()> {
-    let _stash = if builds_locally(ctx) {
-        let stash = StashGuard::acquire(ctx)?;
-        git::require_clean_index()?;
-        Some(stash)
-    } else {
-        None
-    };
+    let _stash = stash_for_local_build(ctx)?;
     println!("{} {}  (pre-release tag: {})", ctx.cfg.name, ctx.version, ctx.pre_tag);
     show_plan(ctx)?;
     ctx.require_confirm(&format!(
@@ -153,7 +157,10 @@ pub fn attach(ctx: &Ctx, run_id: u64) -> Result<()> {
         [] => bail!("--attach finishes a CI build, but this config has no github-dispatch step."),
         many => bail!("--attach takes the run of one CI build step; this config has {}.", many.len()),
     };
-    let tag_sha = git::remote_tag_commit(&ctx.pre_tag)?
+    let tag_sha = ctx
+        .project()
+        .remote_tags()?
+        .remove(&ctx.pre_tag)
         .with_context(|| format!("origin has no tag {}: start the pre-release with `release`.", ctx.pre_tag))?;
     let run = gh::run_info(run_id)?;
     if run.head_sha != tag_sha {
@@ -176,9 +183,8 @@ pub fn attach(ctx: &Ctx, run_id: u64) -> Result<()> {
 
     // Local steps and extra assets build from this checkout: it must be the
     // tagged commit.
-    let _stash = if builds_locally(ctx) {
-        let stash = StashGuard::acquire(ctx)?;
-        git::require_clean_index()?;
+    let stash = stash_for_local_build(ctx)?;
+    if stash.is_some() {
         let head = git::head()?;
         if head != tag_sha {
             bail!(
@@ -190,10 +196,7 @@ pub fn attach(ctx: &Ctx, run_id: u64) -> Result<()> {
                 git::short(&tag_sha)
             );
         }
-        Some(stash)
-    } else {
-        None
-    };
+    }
 
     println!("{} {}  (pre-release tag: {})", ctx.cfg.name, ctx.version, ctx.pre_tag);
     println!("CI run {run_id}: {} at {}, {}  {}", run.workflow_name, git::short(&run.head_sha), run.status, run.url);
@@ -256,5 +259,5 @@ fn stamp_changelog_date(ctx: &Ctx) -> Result<()> {
         return Ok(()); // already dated
     };
     println!("Setting {} release date for {} to {today}…", ctx.cfg.changelog.file.display(), ctx.version);
-    ctx.commit_changelog(&new, "release date", &format!("Set {} release date to {today}", ctx.version))
+    ctx.commit_changelog(&new, "release date", &date_subject(&ctx.version, &today))
 }
