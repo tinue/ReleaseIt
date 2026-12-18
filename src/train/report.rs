@@ -20,7 +20,7 @@ use std::path::Path;
 pub fn status_one(root: &Path) -> Result<bool> {
     gh::require_login()?;
     let here = std::fs::canonicalize(root)?;
-    let train = find_if_any(&here)?.map(|f| Train::load(&f, &Select::default())).transpose()?;
+    let train = find_if_any(&here)?.map(|f| Train::load(&f, &Select::default(), &here)).transpose()?;
     let members = match train.and_then(|t| t.with_upstreams(&here)) {
         Some(members) => members,
         None => {

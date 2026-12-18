@@ -15,8 +15,9 @@ use std::path::Path;
 pub fn local(train: &Train, ui: &Ui, level: Strictness) -> Result<()> {
     train.print_file();
     require(train, level)?;
+    train.print_elsewhere("Built");
     let mut built = Vec::new();
-    for &i in &train.picked {
+    for i in train.worked_on() {
         let steps = steps(train, i)?;
         if steps.is_empty() {
             println!("— {}: nothing to build locally", train.members[i].name);
@@ -57,7 +58,7 @@ pub fn local_one(root: &Path, cfg: &Config, ui: &Ui, level: Strictness) -> Resul
         require_one(root, &cfg.name, level)?;
         return build(root, &cfg.local_build, ui);
     }
-    let mut train = Train::load(&find(root)?, &Select::default())?;
+    let mut train = Train::load(&find(root)?, &Select::default(), root)?;
     train.print_file();
     let here = std::fs::canonicalize(root)?;
     let Some(me) = train.members.iter().position(|m| m.root == here) else {
@@ -130,7 +131,7 @@ fn require(train: &Train, level: Strictness) -> Result<()> {
 fn check_members(train: &Train, level: Strictness) -> Result<()> {
     let mut seen: Vec<&str> = Vec::new();
     let mut problems = Vec::new();
-    for &i in &train.picked {
+    for i in train.worked_on() {
         let m = &train.members[i];
         if seen.contains(&m.top.as_str()) {
             continue;

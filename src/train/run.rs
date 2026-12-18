@@ -55,6 +55,7 @@ pub fn run(train: &Train, ui: &Ui, mode: Mode, mark: bool) -> Result<()> {
     }
     let plan = plan::plan(&facts, mode, &train.selection());
     print_plan(&facts, &plan, mode);
+    train.print_elsewhere("Released");
     if !plan.problems.is_empty() {
         let list: Vec<String> = plan.problem_lines(&facts).iter().map(|p| format!("  {p}")).collect();
         bail!("the train does not start; nothing was changed:\n{}", list.join("\n"));
@@ -63,7 +64,13 @@ pub fn run(train: &Train, ui: &Ui, mode: Mode, mark: bool) -> Result<()> {
         println!("\n[dry-run] nothing was changed.");
         return Ok(());
     }
-    let again = format!("`release train{}{}` again goes on from there", mode.args(), if mark { " --mark-simplified" } else { "" });
+    let again = format!(
+        "`release train{}{}` again{} goes on from there",
+        mode.args(),
+        if mark { " --mark-simplified" } else { "" },
+        // Elsewhere it would release other members.
+        if train.has_ends { ", in the same directory," } else { "" }
+    );
     for s in &plan.steps {
         let m = &train.members[s.member];
         if s.action == Action::Tell {
@@ -204,7 +211,8 @@ pub fn next(train: &Train, ui: &Ui) -> Result<()> {
     train.print_file();
     let facts = facts::collect(&train.members)?;
     let mut start = Vec::new();
-    for &i in &train.picked {
+    train.print_elsewhere("Started");
+    for i in train.worked_on() {
         match facts[i].version.as_ref().map(|v| v.phase) {
             Some(Phase::Released) => start.push(i),
             _ => println!("  {}: nothing to do ({})", facts[i].name, describe(&facts[i])),

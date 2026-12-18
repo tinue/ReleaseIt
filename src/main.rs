@@ -108,7 +108,8 @@ enum Cmd {
         tag: Option<String>,
     },
     /// The projects of a release-train.yaml in the order of their pins; without
-    /// an option: pre-releases.
+    /// an option: pre-releases. The train file's `pin_only` members are only
+    /// re-pinned, except the one the train is started in (or with -C).
     Train {
         #[command(subcommand)]
         action: Option<TrainAction>,
@@ -190,7 +191,7 @@ fn run_train(
 ) -> Result<()> {
     let load = || -> Result<train::Train> {
         let file = file.map_or_else(|| train::find(Path::new(".")), |f| Ok(f.to_path_buf()))?;
-        train::Train::load(&file, select)
+        train::Train::load(&file, select, Path::new("."))
     };
     let optioned = mode.rc || mode.release || mode.next || mode.local;
     anyhow::ensure!(!mark_simplified || mode.rc || mode.release, "--mark-simplified goes with --rc or --release");
@@ -217,6 +218,9 @@ fn run_train(
     anyhow::ensure!(level == Strictness::None || mode.local, "--check and --strict go with --local");
     anyhow::ensure!(select.pin_only.is_empty() || !(mode.next || mode.local), "--pin-only goes with a pre-release, --rc or --release");
     let train = load()?;
+    if file.is_none() {
+        train.require_listed(Path::new("."))?;
+    }
     if mode.local {
         train::local(&train, ui, level)
     } else if mode.next {
