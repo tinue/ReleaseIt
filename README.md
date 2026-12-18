@@ -341,11 +341,12 @@ branches and tags) and take no mode option.
 
 ```
 sde 1.1.0  (/…/Sharp-Data-Exchange)
-  git       clean, pushed
-  release   not in sync: 3 files changed since v1.1.0-pre (on GitHub: pre-release v1.1.0-pre)
-  upstream  cuasm v1.1.0-pre: needs a pre-release first (4 files changed since v1.1.0-pre)
-            waits for cuasm: pre-release it first
-  next      ok: 1.1.0 is in progress on 'dev-1.1.0'
+  git        clean, pushed
+  release    not in sync: 3 files changed since v1.1.0-pre (on GitHub: pre-release v1.1.0-pre)
+  upstream   cuasm v1.1.0-pre: needs a pre-release first (4 files changed since v1.1.0-pre)
+             waits for cuasm: pre-release it first
+  simplified 5 commit(s) behind
+  next       ok: 1.1.0 is in progress on 'dev-1.1.0'
 ```
 
 - **git**: the repository: uncommitted, unpushed or missing commits, a branch
@@ -359,6 +360,10 @@ sde 1.1.0  (/…/Sharp-Data-Exchange)
   project can be released on its own now. The upstreams' checkouts are found
   through the train file; without one, their GitHub releases decide. An
   upstream can be released by itself or with the train.
+- **simplified**: `ok` when the local tag `simplified` is current, else how many
+  commits it is behind (ReleaseIt's own do not count), or that it is missing or
+  not in the branch's history. Only a release candidate needs it, so it does not
+  change the exit code.
 - **next**: whether version and branch are right: released and unchanged since,
   or a version under way on its branch. `NOT OK` when a released version was
   changed (`release --next` was forgotten), origin has a later dev branch, or

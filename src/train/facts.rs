@@ -59,7 +59,7 @@ pub struct Version {
     /// Its build step is of a kind that is gone.
     pub unbuildable: Option<String>,
     pub dev: bool,
-    /// Why its repository's tag `simplified` is not current.
+    /// Why its repository's tag `simplified` is not current (`simplified::problem`).
     pub unsimplified: Option<String>,
     /// Its own files that are changed and not committed.
     pub dirty: Vec<String>,

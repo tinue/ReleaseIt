@@ -256,7 +256,7 @@ impl Report<'_> {
         let mut out = format!("{}{version}  ({})", f.name, f.dir);
         let mut add = |what: &str, lines: &[String]| {
             for (n, l) in lines.iter().enumerate() {
-                out.push_str(&format!("\n  {:<9} {l}", if n == 0 { what } else { "" }));
+                out.push_str(&format!("\n  {:<10} {l}", if n == 0 { what } else { "" }));
             }
         };
         let problems = f.version.as_ref().map_or_else(|| f.git.problems(Strictness::Pushed), |v| v.problems.clone());
@@ -274,6 +274,8 @@ impl Report<'_> {
         }
         add("upstream", &self.upstreams(i));
         if let Some(v) = &f.version {
+            // Only a release candidate wants it: no reason for `NOT OK`.
+            add("simplified", &[v.unsimplified.clone().unwrap_or_else(|| "ok".into())]);
             let (ok, text) = next(v, f.git.branch.as_deref());
             add("next", &[format!("{}: {text}", if ok { "ok" } else { "NOT OK" })]);
         }
@@ -474,6 +476,14 @@ mod tests {
         ] {
             assert!(describe(&v).starts_with(says) || describe(&v).ends_with(says), "{} / {says}", describe(&v));
         }
+    }
+
+    #[test]
+    fn the_simplified_tag_is_no_error() {
+        let mut f = chain([Phase::Open; 3]);
+        assert!(report(&f).product(0).contains("\n  simplified ok\n"), "{}", report(&f).product(0));
+        v(&mut f, 0).unsimplified = Some("2 commit(s) behind".into());
+        assert!(report(&f).product(0).contains("\n  simplified 2 commit(s) behind\n") && report(&f).in_order(0));
     }
 
     #[test]

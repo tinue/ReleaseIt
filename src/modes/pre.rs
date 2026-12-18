@@ -63,7 +63,7 @@ pub fn run(ctx: &Ctx, candidate: Option<Candidate>) -> Result<()> {
         && !mark
         && let Some(why) = simplified::problem(&ctx.root)?
     {
-        bail!("no release candidate: {why}.\n  {}", simplified::remedy("release --rc"));
+        bail!("no release candidate: {}.\n  {}", simplified::refusal(&why), simplified::remedy("release --rc"));
     }
     if let Pre::Unfinished(commit) = &pre
         && can_resume(ctx, commit)?

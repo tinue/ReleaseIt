@@ -391,7 +391,7 @@ fn a_train_of_candidates_wants_the_simplified_tags() {
     git(&down, &["commit", "-q", "--allow-empty", "-m", "more"]);
     git(&down, &["push", "-q"]);
     let err = w.fails(&base, &["--yes", "train", "--rc"]);
-    assert!(err.contains("up: there is no local tag 'simplified'") && err.contains("down: 1 commit(s) since the tag"), "{err}");
+    assert!(err.contains("up: the local tag 'simplified' is missing") && err.contains("down: the local tag 'simplified' is 1 commit(s) behind"), "{err}");
     assert!(!has_tag(&up, "up-v0.1.0-pre"));
     for args in [&["train", "--mark-simplified"][..], &["train", "--next", "--mark-simplified"]] {
         assert!(w.fails(&base, args).contains("goes with --rc or --release"));
@@ -954,8 +954,8 @@ fn status_of_one_product() {
     w.releases("me/up", &[("up-v0.0.9", false)]);
     let out = w.ok(&down, &["status"]);
     assert!(out.contains("Down 0.1.0  ("), "{out}");
-    assert!(out.contains("git       clean, pushed") && out.contains("no pre-release yet (no release yet)"), "{out}");
-    assert!(out.contains("(me/up, by its GitHub releases)") && out.contains("next      ok: 0.1.0 is in progress on 'dev-0.1.0'"), "{out}");
+    assert!(out.contains("git        clean, pushed") && out.contains("no pre-release yet (no release yet)"), "{out}");
+    assert!(out.contains("(me/up, by its GitHub releases)") && out.contains("next       ok: 0.1.0 is in progress on 'dev-0.1.0'"), "{out}");
 
     // With it, by its checkout.
     let yaml = fs::read_to_string(down.join("release.yaml")).unwrap() + "train: ../release-train.yaml\n";

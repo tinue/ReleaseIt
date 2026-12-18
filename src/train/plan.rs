@@ -210,7 +210,7 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
         && let Some(why) = &v.unsimplified
     {
         // It is built by `--rc`, which wants the tag.
-        problems.push(format!("{why}: {}", simplified::remedy(&format!("release train{}", mode.args()))));
+        problems.push(format!("{}: {}", simplified::refusal(why), simplified::remedy(&format!("release train{}", mode.args()))));
     }
     if mode != Mode::Pre && action != Action::FinishRelease {
         for pin in m.pins.iter().filter(|p| p.up.is_none()) {
@@ -581,16 +581,16 @@ pub(super) mod tests {
     #[test]
     fn a_candidate_wants_the_simplified_tag() {
         let mut f = chain([Open; 3]);
-        v(&mut f, 1).unsimplified = Some("2 commit(s) since".into());
+        v(&mut f, 1).unsimplified = Some("2 commit(s) behind".into());
         assert!(all(&f, Mode::Pre).problems.is_empty());
         let lines = all(&f, Mode::Rc).problem_lines(&f);
-        assert!(lines.len() == 1 && lines[0].starts_with("sde: 2 commit(s) since: "), "{lines:?}");
+        assert!(lines.len() == 1 && lines[0].starts_with("sde: the local tag 'simplified' is 2 commit(s) behind: "), "{lines:?}");
         assert!(lines[0].ends_with("release train --rc --mark-simplified"), "{lines:?}");
 
         // Released as it was built: cuasm. Built again on its final pins: sde.
         let mut f = candidates();
         for i in [0, 1] {
-            v(&mut f, i).unsimplified = Some("2 commit(s) since".into());
+            v(&mut f, i).unsimplified = Some("2 commit(s) behind".into());
         }
         let p = all(&f, Mode::Release);
         assert_eq!(p.problems.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1], "{p:?}");
