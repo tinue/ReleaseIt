@@ -19,13 +19,14 @@ pub fn run(ctx: &Ctx, rc: bool) -> Result<()> {
     gh::require()?;
     let branch = git::current_branch()?;
     git::require_release_branch(ctx, &branch, "A pre-release")?;
+    if !super::has_work(ctx)? {
+        return Ok(());
+    }
+    super::refuse_promoting(ctx)?;
     let _stash = StashGuard::acquire(ctx)?;
     git::require_clean_index()?;
     let upstream = git::upstream(&branch)?;
 
-    // Checked before the --rc date stamp (which commits + pushes) so an empty
-    // or missing section aborts before anything is mutated or pushed.
-    require_notes(ctx)?;
     // A release candidate is what gets released: never against a pre-release.
     crate::pins::guard(&ctx.root, &ctx.cfg.pins, rc)?;
     if rc {
@@ -184,7 +185,7 @@ fn build_and_publish(ctx: &Ctx, phase: Phase) -> Result<()> {
         let paths: Vec<&str> = assets.iter().map(|p| sh::path_str(p)).collect::<Result<_>>()?;
         gh::publish_pre(ctx, &paths)?;
     }
-    let r = gh::view(&ctx.pre_tag)
+    let r = gh::view(&ctx.pre_tag)?
         .with_context(|| format!("the build finished but there is no GitHub release '{}'", ctx.pre_tag))?;
     println!("Done.  Pre-release {}: {}  ({} assets)", ctx.pre_tag, r.url, r.assets.len());
     // What this run built; only a release CI published itself is installed

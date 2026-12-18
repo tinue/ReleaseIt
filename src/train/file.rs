@@ -2,9 +2,8 @@
 //! the selection of some of them.
 
 use crate::config::{Config, PinCfg};
-use crate::pins;
 use crate::sh;
-use crate::version::VersionFile;
+use crate::state::Project;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -54,84 +53,34 @@ pub(super) struct Member {
 }
 
 impl Member {
+    /// None for a member without a release of its own.
+    pub(super) fn project(&self) -> Option<Project<'_>> {
+        self.cfg.as_ref().map(|cfg| Project { root: &self.root, cfg })
+    }
+
     pub(super) fn version(&self) -> Result<Option<String>> {
-        match &self.cfg {
-            Some(cfg) => Ok(Some(VersionFile::new(&cfg.version)?.read(&self.root)?)),
-            None => Ok(None),
-        }
+        self.project().map(|p| p.version()).transpose()
     }
 
     pub(super) fn tag(&self, version: &str) -> String {
         format!("{}v{version}", self.tag_prefix)
     }
 
-    /// The member's release tags (final and `-pre`) on origin.
+    /// The member's release tags on origin; none without releases.
     pub(super) fn remote_tags(&self) -> Result<Vec<String>> {
-        let pattern = format!("refs/tags/{}v*", self.tag_prefix);
-        let out = sh::capture(
-            "git",
-            &[
-                "-C",
-                sh::path_str(&self.root)?,
-                "ls-remote",
-                "--tags",
-                "origin",
-                &pattern,
-            ],
-        )?;
-        let mut tags: Vec<String> = out
-            .lines()
-            .filter_map(|l| l.split_once('\t'))
-            .map(|(_, r)| {
-                r.trim_start_matches("refs/tags/")
-                    .trim_end_matches("^{}")
-                    .to_string()
-            })
-            .collect();
-        tags.dedup();
-        Ok(tags)
+        self.project().map_or(Ok(Vec::new()), |p| p.remote_tags())
     }
 
     pub(super) fn last_final(&self, tags: &[String]) -> Option<String> {
-        tags.iter()
-            .filter(|t| !pins::is_pre(t))
-            .filter_map(|t| pins::version_of(t, &self.tag_prefix).map(|v| (v, t.clone())))
-            .max()
-            .map(|(_, t)| t)
+        self.project().and_then(|p| p.last_final(tags))
     }
 
-    /// Commits since `tag` that touch the member's directory, leaving out
-    /// the ones ReleaseIt makes itself (version bump, release date, reopen):
-    /// a version opened by `--next` with nothing in it has none.
     pub(super) fn commits_since(&self, tag: Option<&str>) -> Result<usize> {
-        let root = sh::path_str(&self.root)?;
-        let range = tag.map_or("HEAD".to_string(), |t| format!("{t}..HEAD"));
-        if let Some(t) = tag {
-            self.fetch_tag(t)?;
-        }
-        // The member's directory and what its pins write (a library vendored
-        // beside several products: a re-pin there is work for each of them).
-        let mut args: Vec<String> = ["-C", root, "log", "--format=%s", &range, "--", "."].map(String::from).to_vec();
-        args.extend(self.pin_files());
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let subjects = sh::capture("git", &args)?;
-        Ok(subjects
-            .lines()
-            .filter(|s| !s.is_empty() && !is_bookkeeping(s))
-            .count())
+        self.project().map_or(Ok(0), |p| p.commits_since(tag))
     }
 
-    /// The tag may only be on origin.
-    pub(super) fn fetch_tag(&self, tag: &str) -> Result<()> {
-        let _ = sh::try_capture(
-            "git",
-            &["-C", sh::path_str(&self.root)?, "fetch", "-q", "origin", &format!("refs/tags/{tag}:refs/tags/{tag}")],
-        );
-        Ok(())
-    }
-
-    pub(super) fn pin_files(&self) -> impl Iterator<Item = String> + '_ {
-        self.pins.iter().flat_map(|p| p.files.iter().map(|f| f.display().to_string()))
+    pub(super) fn notes(&self) -> Result<String> {
+        self.project().map_or(Ok(String::new()), |p| p.notes())
     }
 
     /// The commit its `-pre` tag of `version` names on origin, if any.
@@ -165,31 +114,15 @@ impl Member {
         if self.pins.is_empty() {
             return Ok(false);
         }
-        self.fetch_tag(tag)?;
+        if let Some(p) = self.project() {
+            p.fetch_tag(tag)?;
+        }
         let mut args: Vec<String> =
             ["-C", sh::path_str(&self.root)?, "diff", "--name-only", tag, "HEAD", "--"].map(String::from).to_vec();
-        args.extend(self.pin_files());
+        args.extend(self.pins.iter().flat_map(|p| p.files.iter().map(|f| f.display().to_string())));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         Ok(!sh::capture("git", &args)?.is_empty())
     }
-
-    /// The release notes of its current version: the CHANGELOG section, as
-    /// GitHub gets it. Empty if there is none or it is empty.
-    pub(super) fn notes(&self) -> Result<String> {
-        let (Some(cfg), Some(v)) = (&self.cfg, self.version()?) else {
-            return Ok(String::new());
-        };
-        let path = self.root.join(&cfg.changelog.file);
-        let text = std::fs::read_to_string(&path).with_context(|| format!("{} not found", path.display()))?;
-        crate::changelog::for_audience(&crate::changelog::notes(&text, &v), crate::changelog::Audience::GitHub)
-    }
-}
-
-/// A commit ReleaseIt makes on its own (`--next`, `--rc`, `--reopen`).
-pub(super) fn is_bookkeeping(subject: &str) -> bool {
-    (subject.starts_with("Bump ") && subject.contains("version to "))
-        || (subject.starts_with("Set ") && subject.contains(" release date to "))
-        || (subject.starts_with("Reopen ") && subject.ends_with(" CHANGELOG entry"))
 }
 
 /// `owner/repo` of a GitHub remote URL.

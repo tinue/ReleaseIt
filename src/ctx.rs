@@ -4,6 +4,7 @@
 use crate::changelog;
 use crate::config::Config;
 use crate::sh;
+use crate::state::Project;
 use crate::ui::Ui;
 use anyhow::{Context, Result};
 use std::io::Write;
@@ -46,6 +47,10 @@ impl Ctx {
             version,
             ui,
         }
+    }
+
+    pub fn project(&self) -> Project<'_> {
+        Project { root: &self.root, cfg: &self.cfg }
     }
 
     /// Run a shell command line from the config (checks, after_bump, …).

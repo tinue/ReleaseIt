@@ -146,7 +146,7 @@ impl Upload {
         git::require_in_sync(&branch, &upstream)?;
         // iOS and macOS must ship from the same code: a macOS GitHub release
         // (pre-release or final) must exist for this version.
-        if gh::view(&ctx.pre_tag).is_none() && gh::view(&ctx.tag).is_none() {
+        if gh::view(&ctx.pre_tag)?.is_none() && gh::view(&ctx.tag)?.is_none() {
             bail!(
                 "no GitHub release {} or {} found.\n  Publish the macOS pre-release first: release",
                 ctx.pre_tag,

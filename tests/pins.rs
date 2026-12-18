@@ -14,7 +14,7 @@ const FAKE_GH: &str = r#"#!/bin/bash
 echo "$*" >> "$GH_STATE/log"
 case "$1 $2" in
   "release view")
-    f="$GH_STATE/$3.json"; [ -f "$f" ] || exit 1; cat "$f" ;;
+    f="$GH_STATE/$3.json"; [ -f "$f" ] || { echo "release not found" >&2; exit 1; }; cat "$f" ;;
   "release list")
     f="$GH_STATE/list-$(echo "$4" | tr / _).json"; if [ -f "$f" ]; then cat "$f"; else echo "[]"; fi ;;
   "release create")
@@ -115,6 +115,12 @@ impl World {
             format!("[{}]", items.join(",")),
         )
         .unwrap();
+    }
+
+    /// GitHub has the final release of `tag`.
+    fn released(&self, tag: &str) {
+        let json = format!("{{\"isPrerelease\":false,\"isDraft\":false,\"assets\":[],\"url\":\"https://x/{tag}\"}}");
+        fs::write(self.gh.state.join(format!("{tag}.json")), json).unwrap();
     }
 
     /// A project `name` (bare origin `<name>-origin.git`, clone `name`) on
@@ -549,6 +555,7 @@ fn released_products_sharing_a_vendored_pin_are_both_released() {
     let work = vendored_products(&w);
     for p in ["a", "b"] {
         git(&work, &["tag", &format!("{p}-v0.1.0")]);
+        w.released(&format!("{p}-v0.1.0"));
     }
     git(&work, &["push", "-q", "--tags"]);
     let base = w.path("");

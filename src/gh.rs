@@ -2,7 +2,7 @@
 
 use crate::ctx::Ctx;
 use crate::sh;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::path::Path;
 use std::time::Duration;
@@ -31,13 +31,24 @@ pub fn require() -> Result<()> {
     sh::require_tool("gh", "Install with: brew install gh  (then: gh auth login)")
 }
 
-/// The release for `tag`, or `None` if there is none.
-pub fn view(tag: &str) -> Option<Release> {
-    let json = sh::try_capture(
-        "gh",
-        &["release", "view", tag, "--json", "isPrerelease,isDraft,assets,url"],
-    )?;
-    serde_json::from_str(&json).ok()
+/// The release for `tag` of the repository here, or `None` if there is none.
+pub fn view(tag: &str) -> Result<Option<Release>> {
+    view_in(Path::new("."), tag)
+}
+
+/// The release for `tag` of the repository at `dir`, or `None` if there is
+/// none. Only GitHub's own "release not found" means none: no login or no
+/// connection is an error, never "not released".
+pub fn view_in(dir: &Path, tag: &str) -> Result<Option<Release>> {
+    let args = ["release", "view", tag, "--json", "isPrerelease,isDraft,assets,url"];
+    let (ok, out, err) = sh::output_in(dir, "gh", &args)?;
+    if ok {
+        return Ok(Some(serde_json::from_str(&out).context("gh release view: unexpected answer")?));
+    }
+    if err.contains("release not found") {
+        return Ok(None);
+    }
+    bail!("cannot ask GitHub for the release {tag}: {}", err.trim());
 }
 
 /// Create or update the pre-release for `ctx.pre_tag` with `assets`.
@@ -45,7 +56,7 @@ pub fn publish_pre(ctx: &Ctx, assets: &[&str]) -> Result<()> {
     let notes = ctx.notes_file()?;
     let notes_path = sh::path_str(notes.path())?;
     let title = format!("{} (pre-release)", ctx.cfg.title(&ctx.version));
-    if let Some(existing) = view(&ctx.pre_tag) {
+    if let Some(existing) = view(&ctx.pre_tag)? {
         println!("Pre-release {} exists — updating…", ctx.pre_tag);
         ctx.run(
             "gh",

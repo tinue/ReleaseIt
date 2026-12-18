@@ -23,6 +23,9 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     gh::require()?;
     let branch = git::current_branch()?;
     git::require_release_branch(ctx, &branch, "--release")?;
+    if !super::has_work(ctx)? {
+        return Ok(());
+    }
     let _stash = StashGuard::acquire(ctx)?;
     git::require_clean_index()?;
 
@@ -35,7 +38,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         );
     }
 
-    let Some(pre) = gh::view(&ctx.pre_tag) else {
+    let Some(pre) = gh::view(&ctx.pre_tag)? else {
         bail!("no GitHub pre-release '{}'. Run `release` first.", ctx.pre_tag);
     };
     if !pre.is_prerelease {
@@ -147,7 +150,7 @@ fn retarget_and_verify(ctx: &Ctx, pre_assets: usize) -> Result<()> {
     }
 
     println!("Verifying published release {}…", ctx.tag);
-    let r = gh::view(&ctx.tag).with_context(|| format!("release {} not found after promotion", ctx.tag))?;
+    let r = gh::view(&ctx.tag)?.with_context(|| format!("release {} not found after promotion", ctx.tag))?;
     if r.assets.len() != pre_assets {
         bail!("release {} has {} asset(s), expected {pre_assets} (unchanged from {})", ctx.tag, r.assets.len(), ctx.pre_tag);
     }

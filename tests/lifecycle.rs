@@ -14,7 +14,8 @@ const FAKE_GH: &str = r#"#!/bin/bash
 echo "$*" >> "$GH_STATE/log"
 case "$1 $2" in
   "release view")
-    f="$GH_STATE/$3.json"; [ -f "$f" ] || exit 1; cat "$f" ;;
+    if [ -e "$GH_STATE/no-login" ]; then echo "HTTP 401: Bad credentials" >&2; exit 1; fi
+    f="$GH_STATE/$3.json"; [ -f "$f" ] || { echo "release not found" >&2; exit 1; }; cat "$f" ;;
   "release create")
     tag="$3"; shift 3; assets=""
     while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do assets="$assets${assets:+,}{\"name\":\"$(basename "$1")\"}"; shift; done
@@ -233,6 +234,72 @@ fn full_cycle() {
 
     // A second --next for the same version is refused.
     fails(&env, &["--yes", "--next", "--version", "0.1.1"]);
+}
+
+/// What does not apply to the version's state is skipped: exit 0, nothing changed.
+#[test]
+fn a_released_or_empty_version_is_skipped() {
+    let env = setup();
+    let state = |env: &Env| (git(&env.remote, &["for-each-ref"]), git(&env.work, &["rev-parse", "--abbrev-ref", "HEAD"]));
+
+    // Open: there is no next version to start.
+    let before = state(&env);
+    assert!(ok(&env, &["--yes", "--next"]).contains("0.1.0 is not released yet; nothing to do"));
+    assert_eq!(state(&env), before);
+
+    ok(&env, &["--yes", "--rc"]);
+    ok(&env, &["--yes", "--release"]);
+    let before = state(&env);
+    for args in [&["--yes"][..], &["--yes", "--rc"], &["--yes", "--release"]] {
+        let out = ok(&env, args);
+        assert!(out.contains("Demo 0.1.0 is released; nothing to do.") && !out.contains("Warning"), "{out}");
+    }
+    assert_eq!(state(&env), before);
+
+    // Work after the release, `--next` forgotten.
+    fs::write(env.work.join("late.txt"), "x").unwrap();
+    git(&env.work, &["add", "late.txt"]);
+    git(&env.work, &["commit", "-q", "-m", "late"]);
+    assert!(ok(&env, &["--yes"]).contains("Warning: 1 file(s) changed since v0.1.0"));
+    git(&env.work, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // Empty: --next ran, nothing is in the version yet.
+    ok(&env, &["--yes", "--next"]);
+    let before = state(&env);
+    assert_eq!(before.1, "dev-0.1.1");
+    for args in [&["--yes"][..], &["--yes", "--rc"], &["--yes", "--release"]] {
+        let out = ok(&env, args);
+        assert!(out.contains("Demo 0.1.1 has nothing to release") && !out.contains("Warning"), "{out}");
+    }
+    assert!(ok(&env, &["--yes", "--next"]).contains("0.1.1 is not released yet"));
+    // From the released branch: the next version is started already.
+    git(&env.work, &["checkout", "-q", "dev-0.1.0"]);
+    assert!(ok(&env, &["--yes", "--next"]).contains("0.1.1 is started already, on branch 'dev-0.1.1'"));
+    assert!(fails(&env, &["--yes", "--next", "--version", "0.1.1"]).contains("already exists"));
+    assert_eq!(state(&env), (before.0, "dev-0.1.0".to_string()));
+
+    // A commit without a CHANGELOG line is counted.
+    git(&env.work, &["checkout", "-q", "dev-0.1.1"]);
+    git(&env.work, &["commit", "-q", "--allow-empty", "-m", "nothing"]);
+    fs::write(env.work.join("TODO.md"), "x").unwrap();
+    git(&env.work, &["add", "TODO.md"]);
+    git(&env.work, &["commit", "-q", "-m", "a todo"]);
+    let out = ok(&env, &["--yes"]);
+    assert!(out.contains("Warning: 1 commit(s) since v0.1.0"), "{out}");
+}
+
+/// GitHub not answering is an error, never "not released"; a final tag
+/// without its GitHub release is an interrupted `--release`.
+#[test]
+fn an_unknown_or_unfinished_release_is_not_a_state_to_go_on_from() {
+    let env = setup();
+    git(&env.work, &["tag", "v0.1.0"]);
+    git(&env.work, &["push", "-q", "origin", "v0.1.0"]);
+    for args in [&["--yes"][..], &["--yes", "--rc"], &["--yes", "--next"]] {
+        assert!(fails(&env, args).contains("its release is not finished: run `release --release` again"));
+    }
+    fs::write(env.gh.state.join("no-login"), "").unwrap();
+    assert!(fails(&env, &["--yes"]).contains("cannot ask GitHub for the release v0.1.0: HTTP 401"));
 }
 
 #[test]

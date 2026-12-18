@@ -11,6 +11,7 @@ use crate::ctx::Ctx;
 use crate::git::{self, StashGuard};
 use crate::project_list;
 use crate::sh;
+use crate::state::Phase;
 use crate::version::{self, VersionFile};
 use anyhow::{Result, bail};
 
@@ -18,28 +19,35 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     if ctx.cfg.branching == Branching::Trunk {
         return run_trunk(ctx, version_override);
     }
+    if version_override.is_none() && !released(ctx)? {
+        return Ok(());
+    }
     let main = ctx.cfg.main_branch.as_str();
     if !git::branch_exists_local(main) && !git::branch_exists_remote(main) {
         bail!("'{main}' does not exist yet locally or on origin. Run `release --release` first.");
     }
-    let _stash = StashGuard::acquire(ctx)?;
-    git::require_clean_index()?;
-
+    // What to start is known, and checked, before the checkout changes.
     println!("Fetching {main}…");
-    git::checkout_main_ff(ctx)?;
-
+    sh::run("git", &["fetch", "origin", main, "--quiet"])?;
     let vf = VersionFile::new(&ctx.cfg.version)?;
-    // Under --dry-run the checkout above didn't happen, so this reads the
-    // starting branch's version — close enough for a preview.
-    let current = vf.read(&ctx.root)?;
+    let on_main = format!("origin/{main}:./{}", sh::path_str(&vf.path)?);
+    let current = vf.read_text(&sh::capture("git", &["show", &on_main])?)?;
     let next = next_version(ctx, &current, version_override)?;
     let branch = ctx.cfg.next.branch.replace("{version}", &next);
+    if version_override.is_none() && (git::branch_exists_local(&branch) || git::branch_exists_remote(&branch)) {
+        println!("{} {next} is started already, on branch '{branch}'; nothing to do:  git checkout {branch}", ctx.cfg.name);
+        return Ok(());
+    }
     if git::branch_exists_local(&branch) {
         bail!("branch '{branch}' already exists locally.");
     }
     if git::branch_exists_remote(&branch) {
         bail!("branch '{branch}' already exists on origin.");
     }
+
+    let _stash = StashGuard::acquire(ctx)?;
+    git::require_clean_index()?;
+    git::checkout_main_ff(ctx)?;
 
     println!("Starting {next} on branch {branch} (from {main} @ {current})…");
     ctx.run("git", &["checkout", "-b", &branch])?;
@@ -59,6 +67,18 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whether the current version is released, so that a next one can start;
+/// says so when it is not. An interrupted `--release` is an error.
+fn released(ctx: &Ctx) -> Result<bool> {
+    let p = ctx.project();
+    super::refuse_promoting(ctx)?;
+    if p.phase(&p.remote_tags()?)? == Phase::Released {
+        return Ok(true);
+    }
+    println!("{} {} is not released yet; nothing to do: it is the next version.", ctx.cfg.name, ctx.version);
+    Ok(false)
 }
 
 fn next_version(ctx: &Ctx, current: &str, version_override: Option<&str>) -> Result<String> {
@@ -95,6 +115,9 @@ fn commit_bump(ctx: &Ctx, vf: &VersionFile, current: &str, next: &str, msg: &str
 fn run_trunk(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     let branch = git::current_branch()?;
     git::require_release_branch(ctx, &branch, "--next")?;
+    if version_override.is_none() && !released(ctx)? {
+        return Ok(());
+    }
     let _stash = StashGuard::acquire(ctx)?;
     git::require_clean_index()?;
     git::require_in_sync(&branch, &git::upstream(&branch)?)?;
