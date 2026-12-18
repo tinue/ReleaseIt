@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.9.0] - work in progress
+## [0.9.0] - 2026-12-18
 
 - **Pins can name the build instead of the tag**: `by: build` in a pin. It records the commit and the SHA-256 of the assets it uses, which stay the same when the upstream's candidate is released. `release train --release` then re-pins and builds nothing, it only promotes. A pin to a candidate that was built again since is still re-pinned and its product rebuilt. Pins by tag work as before, and both kinds mix.
   - `read.assets` (and `assets_file`) finds the SHA-256s. The `update` command gets `{from}`, the tag the release has right now; `{tag}` is the final one.
