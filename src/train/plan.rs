@@ -78,8 +78,6 @@ pub struct Selection<'a> {
     pub order: &'a [usize],
     pub picked: &'a [usize],
     pub pin_only: &'a [usize],
-    /// Not reached from where the train is started: as if not in the train.
-    pub beyond: &'a [usize],
 }
 
 /// What a member offers its downstreams in this train.
@@ -99,7 +97,7 @@ enum Offer {
 pub fn plan(facts: &[Facts], mode: Mode, sel: &Selection) -> Plan {
     let mut p = Plan::default();
     let mut offers: Vec<Offer> = vec![Offer::Nothing(None); facts.len()];
-    for &i in sel.order.iter().filter(|i| !sel.beyond.contains(i)) {
+    for &i in sel.order {
         offers[i] = member(facts, mode, sel, i, &offers, &mut p);
     }
     p.steps.sort_by_key(|s| turn(facts, sel, s));
@@ -111,17 +109,14 @@ pub fn plan(facts: &[Facts], mode: Mode, sel: &Selection) -> Plan {
 /// next product fail, the pins are made.
 fn turn(facts: &[Facts], sel: &Selection, s: &Step) -> (Option<usize>, bool) {
     let place = |i: usize| sel.order.iter().position(|&o| o == i);
-    let last = facts[s.member]
-        .pins
-        .iter()
-        .filter_map(|p| p.up)
-        .filter(|u| sel.picked.contains(u) && !sel.pin_only.contains(u))
-        .filter_map(place)
-        .max();
-    match last {
-        Some(_) if s.action == Action::Pin => (last, true),
-        _ => (place(s.member), false),
+    if s.action == Action::Pin {
+        let ups = facts[s.member].pins.iter().filter_map(|p| p.up);
+        let last = ups.filter(|u| sel.picked.contains(u) && !sel.pin_only.contains(u)).filter_map(place).max();
+        if last.is_some() {
+            return (last, true);
+        }
     }
+    (place(s.member), false)
 }
 
 /// Decide for member `i`; its upstreams are decided.
@@ -481,7 +476,7 @@ pub(super) mod tests {
     fn without(f: &[Facts], mode: Mode, skip: &[usize]) -> Plan {
         let order: Vec<usize> = (0..f.len()).collect();
         let picked: Vec<usize> = order.iter().copied().filter(|i| !skip.contains(i)).collect();
-        plan(f, mode, &Selection { order: &order, picked: &picked, pin_only: &[], beyond: &[] })
+        plan(f, mode, &Selection { order: &order, picked: &picked, pin_only: &[] })
     }
 
     fn all(f: &[Facts], mode: Mode) -> Plan {
@@ -702,17 +697,17 @@ pub(super) mod tests {
     }
 
     /// cuasm <- sde <- emu and cuasm <- sdk, started in sde (`emu`, `sdk` only
-    /// get their pin) or in cuasm (`sde`, `sdk` do; `emu` is beyond).
+    /// get their pin) or in cuasm (`sde`, `sdk` do; `emu` is not in it).
     #[test]
     fn pins_go_before_the_next_product_and_no_further() {
         let mut f = candidates();
         f.push(facts("sdk", version("1.1.0", Open), vec![on(0, "v1.0.0")]));
         let order = [0, 1, 2, 3];
-        let p = plan(&f, Mode::Release, &Selection { order: &order, picked: &order, pin_only: &[2, 3], beyond: &[] });
+        let p = plan(&f, Mode::Release, &Selection { order: &order, picked: &order, pin_only: &[2, 3] });
         assert!(p.problems.is_empty(), "{p:?}");
         assert_eq!(members(&p), [0, 3, 1, 2]);
 
-        let from_cuasm = Selection { order: &order, picked: &[0, 1, 3], pin_only: &[1, 3], beyond: &[2] };
+        let from_cuasm = Selection { order: &[0, 1, 3], picked: &[0, 1, 3], pin_only: &[1, 3] };
         let p = plan(&f, Mode::Release, &from_cuasm);
         assert_eq!(members(&p), [0, 1, 3]);
         assert!(p.skipped.is_empty() && p.warnings.is_empty() && p.problems.is_empty(), "{p:?}");
@@ -736,7 +731,7 @@ pub(super) mod tests {
     fn pin_only() {
         let f = candidates();
         let order = [0, 1, 2];
-        let p = plan(&f, Mode::Release, &Selection { order: &order, picked: &order, pin_only: &[1], beyond: &[] });
+        let p = plan(&f, Mode::Release, &Selection { order: &order, picked: &order, pin_only: &[1] });
         assert_eq!(p.steps[1], Step { member: 1, pins: vec![(0, "v1.1.0".into())], action: Action::Pin, tag: None });
         // What is below it would be released on a pre-release.
         assert!(p.problem_lines(&f)[0].contains("emu: pin p1 is on v1.1.0-pre"), "{p:?}");

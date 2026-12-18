@@ -432,9 +432,8 @@ members:
     pins: [ … ]                     # as in release.yaml
 ```
 
-The file is the one of `-f FILE`; else a
-`release-train.yaml` in the directory or above it, up to the repository's top;
-else the one the project's `release.yaml` names, relative to itself:
+The file is the one of `-f FILE`; else a `release-train.yaml` in the directory
+or above it, up to the repository's top; else the one the project's `release.yaml` names, relative to itself:
 
 ```yaml
 train: ../Calc-U/release-train.yaml   # must list this project
@@ -444,7 +443,8 @@ A pin's upstream is the member whose origin is `repo` (or `remote`) and whose
 `tag_prefix` matches; it goes first. Pins to projects outside the train are
 left alone; a cycle is an error naming its members.
 
-The options are the single project's, for every member the train works on, upstreams first:
+The options are the single project's, for every member the train works on,
+upstreams first:
 
 | | |
 |---|---|
@@ -490,14 +490,14 @@ until then the train does not start.
 `--next` and `--local` only concern the members the train works on: to build an
 emulator against a changed cuasm, start `--local` in that emulator. `--from`,
 `--only`, `--skip` and `--pin-only` choose among the members the train reaches;
-to name another one is an error. `release train status` always shows the full
+to name another one is an error (except for `--skip`). `release train status` always shows the full
 train, wherever it is called.
 
 Started outside its products (above them, in a project it does not list, in a
 member without releases) the train refuses, except for `status`.
 
-**The plan.** Before it changes anything the train reads all members and decides
-what each does. `--dry-run` prints that plan. Members that are released or
+**The plan.** Before it changes anything the train reads all members it reaches
+and decides what each does. `--dry-run` prints that plan. Members that are released or
 empty, or whose build is finished and current, are skipped. It does not start,
 and lists every problem at once, when
 
@@ -520,17 +520,18 @@ and lists every problem at once, when
 - a member's `--release` was interrupted (`train --release` finishes it).
 
 It asks before each member (`-y` answers yes). After a failure, run the same
-command again in the same directory: everything is read from the repositories, so it goes on where it
-stopped. After `--release` it asks once whether to start the next versions;
-under `-y` it only names the command.
+command again in the same directory: everything is read from the repositories,
+so it goes on where it stopped. After `--release` it asks once whether to start
+the next versions; under `-y` it only names the command.
 
 A `release: false` member is never changed: after `--release` the train prints
 its pins' update commands, to be run within its own publishing procedure (a
 website that publishes on push).
 
 **Building locally.** `release train --local` builds the checkouts of the
-product it is started in and of what that is built on, as they are, whatever their state, to try a change in an upstream with its
-downstreams before any release. Per member: each pin's `local` command, with
+product it is started in and of what that is built on, as they are, whatever
+their state, to try a change in an upstream with its downstreams before any
+release. Per member: each pin's `local` command, with
 `{path}` the upstream member's absolute path (pins to projects outside the train
 have none), then the member's `local_build` commands, all from its root. It
 changes nothing in git or on GitHub and does not ask; the first failing command

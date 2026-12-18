@@ -170,8 +170,6 @@ pub struct Train {
     picked: Vec<usize>,
     /// Those of them that only get a pin.
     pin_only: Vec<usize>,
-    /// What the train does not reach from where it is started.
-    beyond: Vec<usize>,
     /// The product it is started in; None for the full train.
     start: Option<usize>,
 }
@@ -186,15 +184,15 @@ impl Train {
         let (members, groups) = load_all(file)?;
         let order = order(&members)?;
         let train =
-            Train { file: file.to_path_buf(), picked: order.clone(), order, pin_only: vec![], beyond: vec![], start: None, members };
+            Train { file: file.to_path_buf(), picked: order.clone(), order, pin_only: vec![], start: None, members };
         Ok((train, groups))
     }
 
     /// The train started in the product at or above `here`: it works on that
     /// one and what it is built on. Members that pin one of these only get the
-    /// pin, the others are beyond it. `sel` narrows that down.
+    /// pin; the others are not in it. `sel` narrows that down.
     pub fn started_in(file: &Path, sel: &Select, here: &Path) -> Result<Train> {
-        let (mut train, groups) = Self::load_with_groups(file)?;
+        let (train, groups) = Self::load_with_groups(file)?;
         let members = &train.members;
         let Some(start) = started_in(members, here)? else {
             let list: Vec<String> = train
@@ -213,11 +211,8 @@ impl Train {
             );
         };
         let work = built_on(members, &train.order, start);
-        let gets_pin = |i: usize| {
-            !work.contains(&i) && members[i].pins.iter().any(|p| upstream_of(members, p).is_some_and(|u| work.contains(&u)))
-        };
-        let (reached, beyond): (Vec<usize>, Vec<usize>) =
-            train.order.iter().copied().partition(|&i| work.contains(&i) || gets_pin(i));
+        let pins_work = |i: usize| members[i].pins.iter().any(|p| upstream_of(members, p).is_some_and(|u| work.contains(&u)));
+        let reached: Vec<usize> = train.order.iter().copied().filter(|&i| work.contains(&i) || pins_work(i)).collect();
         for name in sel.from.iter().chain(&sel.only).chain(&sel.pin_only) {
             let names = expand(std::slice::from_ref(name), members, &groups, file)?;
             if !reached.iter().any(|&i| names.contains(&members[i].name)) {
@@ -226,11 +221,16 @@ impl Train {
         }
         let pin_only = expand(&sel.pin_only, members, &groups, file)?;
         let picked = select(members, &groups, file, &reached, sel)?;
-        train.pin_only =
-            reached.iter().copied().filter(|&i| !work.contains(&i) || pin_only.contains(&members[i].name)).collect();
-        (train.picked, train.beyond) = (picked, beyond);
-        train.start = Some(start);
-        Ok(train)
+        // From here on a member's index is its place in `reached`.
+        let places = |wanted: &dyn Fn(usize) -> bool| (0..reached.len()).filter(|&k| wanted(reached[k])).collect::<Vec<_>>();
+        Ok(Train {
+            order: places(&|_| true),
+            picked: places(&|i| picked.contains(&i)),
+            pin_only: places(&|i| !work.contains(&i) || pin_only.contains(&members[i].name)),
+            start: reached.iter().position(|&i| i == start),
+            file: train.file,
+            members: take(train.members, &reached),
+        })
     }
 
     /// The picked members that are not only pinned: `--next` and `--local`
@@ -254,7 +254,7 @@ impl Train {
     }
 
     pub(super) fn selection(&self) -> Selection<'_> {
-        Selection { order: &self.order, picked: &self.picked, pin_only: &self.pin_only, beyond: &self.beyond }
+        Selection { order: &self.order, picked: &self.picked, pin_only: &self.pin_only }
     }
 
     pub(super) fn print_file(&self) {
@@ -266,9 +266,14 @@ impl Train {
     pub(super) fn with_upstreams(self, root: &Path) -> Option<Vec<Member>> {
         let me = self.members.iter().position(|m| m.root == root)?;
         let wanted = built_on(&self.members, &self.order, me);
-        let mut members: Vec<Option<Member>> = self.members.into_iter().map(Some).collect();
-        wanted.into_iter().map(|i| members[i].take()).collect()
+        Some(take(self.members, &wanted))
     }
+}
+
+/// The members `wanted`, in that order.
+fn take(members: Vec<Member>, wanted: &[usize]) -> Vec<Member> {
+    let mut members: Vec<Option<Member>> = members.into_iter().map(Some).collect();
+    wanted.iter().filter_map(|&i| members[i].take()).collect()
 }
 
 type Groups = BTreeMap<String, Vec<String>>;

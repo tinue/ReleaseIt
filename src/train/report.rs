@@ -35,8 +35,8 @@ pub fn status_one(root: &Path) -> Result<bool> {
     Ok(report.in_order(me))
 }
 
-/// `release train status`: the full train, wherever it is started, then every member. Whether the train
-/// could start and every member is in order.
+/// `release train status`: the full train, wherever it is started, then every
+/// member. Whether the train could start and every member is in order.
 pub fn status(train: &Train) -> Result<bool> {
     gh::require_login()?;
     train.print_file();
@@ -444,7 +444,7 @@ mod tests {
 
     fn train(facts: &[Facts]) -> (bool, String) {
         let order: Vec<usize> = (0..facts.len()).collect();
-        let plan = plan(facts, Mode::Pre, &Selection { order: &order, picked: &order, pin_only: &[], beyond: &[] });
+        let plan = plan(facts, Mode::Pre, &Selection { order: &order, picked: &order, pin_only: &[] });
         report(facts).train(&order, &plan)
     }
 

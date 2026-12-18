@@ -11,7 +11,8 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 /// `release train --local`: the product it is started in and what that is
-/// built on, built from their checkouts, upstreams first, whatever their state: trying a change needs no new version yet.
+/// built on, built from their checkouts, upstreams first, whatever their state:
+/// trying a change needs no new version yet.
 pub fn local(train: &Train, ui: &Ui, level: Strictness) -> Result<()> {
     train.print_file();
     train.print_reach(false);

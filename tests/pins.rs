@@ -156,22 +156,22 @@ impl World {
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
 
-    /// `release` in `dir` with the train file next to the projects.
-    fn train(&self, dir: &Path, args: &[&str]) -> Output {
-        let file = self.path("release-train.yaml");
-        self.release(dir, &[args, &["-f", file.to_str().unwrap()]].concat())
-    }
-
+    /// `ok`, with the train file next to the projects.
     fn train_ok(&self, dir: &Path, args: &[&str]) -> String {
-        let out = self.train(dir, args);
-        assert!(out.status.success(), "release {args:?} failed");
-        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+        self.ok(dir, &[args, &["-f", self.path("release-train.yaml").to_str().unwrap()]].concat())
     }
 
     fn train_fails(&self, dir: &Path, args: &[&str]) -> String {
-        let out = self.train(dir, args);
-        assert!(!out.status.success(), "release {args:?} succeeded");
-        String::from_utf8_lossy(&out.stderr).into_owned()
+        self.fails(dir, &[args, &["-f", self.path("release-train.yaml").to_str().unwrap()]].concat())
+    }
+
+    /// A repository without releases.
+    fn site(&self) -> PathBuf {
+        let site = self.path("site");
+        fs::create_dir_all(&site).unwrap();
+        git(&site, &["init", "-q", "-b", "main"]);
+        git(&site, &["remote", "add", "origin", self.path("site-origin.git").to_str().unwrap()]);
+        site
     }
 }
 
@@ -194,6 +194,11 @@ pins:
 "#,
         remote = remote.display()
     )
+}
+
+/// `yaml` whose pin also records the commit (`read.commit`).
+fn by_commit(yaml: &str) -> String {
+    yaml.replace("regex: '^up=(\\S+)' }", "regex: '^up=(\\S+)', commit: '(?m)^commit=(\\S+)' }")
 }
 
 #[test]
@@ -505,7 +510,7 @@ fn work_after_a_release_is_not_left_out_silently() {
     assert!(w.train_fails(&down, &["--yes", "train"]).contains("but origin has dev-0.1.1 already"));
 }
 
-/// Started anywhere in the train it is the same train: above, from a product
+/// The same train file is found from everywhere: above, from a product
 /// directory, and through `train:` from another repository.
 #[test]
 fn the_train_file_is_found_from_every_member() {
@@ -563,10 +568,7 @@ fn the_old_forms_name_the_new_ones() {
 fn a_member_without_releases_is_only_told() {
     let w = World::new();
     let (up, _down) = two_projects(&w);
-    let site = w.path("site");
-    fs::create_dir_all(&site).unwrap();
-    git(&site, &["init", "-q", "-b", "main"]);
-    git(&site, &["remote", "add", "origin", w.path("site-origin.git").to_str().unwrap()]);
+    let site = w.site();
     fs::write(site.join("pins.txt"), "up=up-v0.0.9\n").unwrap();
     let train = format!(
         "members:\n  - {{ name: up, path: up }}\n  - name: site\n    path: site\n    release: false\n    pins:\n      \
@@ -732,25 +734,18 @@ fn a_shared_library_is_not_changed_under_a_released_product() {
 /// up <- mid <- a, b and up <- side, like the Calc-U train, each with a
 /// candidate to make and a local build. Their directories in that order.
 fn branched_train(w: &World) -> [PathBuf; 5] {
-    let yaml = |name: &str| {
-        format!("name: {name}\ntag_prefix: {name}-\nversion: {{ preset: cargo }}\nchangelog: {{ wip_marker: WIP }}\nnext: {{ bump: patch }}\n\
-             local_build: ['echo build-{name}']\n")
-    };
+    let own = |name: &str| format!("tag_prefix: {name}-\nlocal_build: ['echo build-{name}']\n");
     let pinning = |name: &str, up: &str| {
-        let pin = format!(
-            "pins:\n  - name: {up}\n    repo: me/{up}\n    tag_prefix: {up}-\n    remote: {}\n    \
-             read: {{ file: deps.txt, regex: '^up=(\\S+)', commit: '(?m)^commit=(\\S+)' }}\n    \
-             update: printf 'up=%s\\ncommit=%s\\n' {{tag}} {{commit}} > deps.txt\n    files: [deps.txt]\n",
-            w.path(&format!("{up}-origin.git")).display()
-        );
-        w.project(name, &(yaml(name) + &pin), &[("deps.txt", &format!("up={up}-v0.0.9\ncommit=0\n"))])
+        let yaml = by_commit(&pinned_yaml(name, &w.path(&format!("{up}-origin.git")), &format!("{up}-"))) + &own(name);
+        w.project(name, &yaml, &[("deps.txt", &format!("up={up}-v0.0.9\ncommit=0\n"))])
     };
     let old = |work: &Path, name: &str| {
         let tag = format!("{name}-v0.0.9");
         git(work, &["tag", &tag, "main"]);
         git(work, &["push", "-q", "origin", &tag]);
     };
-    let up = w.project("up", &yaml("up"), &[]);
+    let yaml = "name: up\nversion: { preset: cargo }\nchangelog: { wip_marker: WIP }\nnext: { bump: patch }\n";
+    let up = w.project("up", &(yaml.to_string() + &own("up")), &[]);
     old(&up, "up");
     let mid = pinning("mid", "up");
     old(&mid, "mid");
@@ -884,10 +879,7 @@ fn status_is_always_the_full_train() {
 fn the_train_starts_in_one_of_its_products_only() {
     let w = World::new();
     let work = vendored_products(&w);
-    let site = w.path("site");
-    fs::create_dir_all(&site).unwrap();
-    git(&site, &["init", "-q", "-b", "main"]);
-    git(&site, &["remote", "add", "origin", w.path("site-origin.git").to_str().unwrap()]);
+    let site = w.site();
     let train = "members:\n  - { name: a, path: products/a }\n  - { name: site, path: ../site, release: false }\n";
     let file = work.join("release-train.yaml");
     fs::write(&file, train).unwrap();
@@ -1029,10 +1021,7 @@ fn local_check_and_strict_and_the_trains_pre_flight() {
 /// train file listing both.
 fn pre_train(w: &World) -> (PathBuf, PathBuf) {
     let (up, down) = two_projects(w);
-    let yaml = fs::read_to_string(down.join("release.yaml")).unwrap().replace(
-        "regex: '^up=(\\S+)' }",
-        "regex: '^up=(\\S+)', commit: '(?m)^commit=(\\S+)' }",
-    );
+    let yaml = by_commit(&fs::read_to_string(down.join("release.yaml")).unwrap());
     fs::write(down.join("release.yaml"), yaml).unwrap();
     git(&down, &["commit", "-q", "-am", "pin by commit"]);
     git(&down, &["push", "-q"]);
