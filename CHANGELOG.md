@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.7.0] - work in progress
+## [0.7.0] - 2026-12-18
 
 - **`release status` shows the tag `simplified`**: `ok`, or how many commits it is behind; `release train status` does so for every member. It does not change the exit code.
 - **The train releases a product at its end only when started there**: members (or groups) in the new `pin_only:` of `release-train.yaml` are only re-pinned, except the one the train is started in (its directory, or `-C`). `--next` and `--local` leave the others alone.
