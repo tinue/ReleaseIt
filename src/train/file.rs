@@ -19,10 +19,6 @@ struct TrainFile {
     /// (`--only`, `--skip`, `--pin-only`).
     #[serde(default)]
     groups: BTreeMap<String, Vec<String>>,
-    /// Members (or groups) that are only re-pinned, unless the train is
-    /// started in their directory.
-    #[serde(default)]
-    pin_only: Vec<String>,
     members: Vec<MemberCfg>,
 }
 
@@ -171,45 +167,70 @@ pub struct Train {
     pub(super) members: Vec<Member>,
     /// All of them, upstreams first.
     pub(super) order: Vec<usize>,
-    pub(super) picked: Vec<usize>,
-    /// `--pin-only`, and `elsewhere`.
-    pub(super) pin_only: Vec<usize>,
-    /// The picked of the file's `pin_only` members the train was not started in.
-    elsewhere: Vec<usize>,
-    /// The file has `pin_only` members: where the train is started matters.
-    pub(super) has_ends: bool,
+    picked: Vec<usize>,
+    /// Those of them that only get a pin.
+    pin_only: Vec<usize>,
+    /// What the train does not reach from where it is started.
+    beyond: Vec<usize>,
+    /// The product it is started in; None for the full train.
+    start: Option<usize>,
 }
 
 impl Train {
-    /// `here`: the directory the train is started in.
-    pub fn load(file: &Path, sel: &Select, here: &Path) -> Result<Train> {
-        let (members, groups, ends) = load_all(file)?;
-        let order = order(&members)?;
-        let picked = select(&members, &groups, file, &order, sel)?;
-        let names = expand(&sel.pin_only, &members, &groups, file)?;
-        let ends = expand(&ends, &members, &groups, file)?;
-        let started_in = started_in(&members, here)?;
-        let elsewhere: Vec<usize> =
-            picked.iter().copied().filter(|&i| ends.contains(&members[i].name) && started_in != Some(i)).collect();
-        let pin_only =
-            (0..members.len()).filter(|i| elsewhere.contains(i) || names.contains(&members[*i].name)).collect();
-        Ok(Train { file: file.to_path_buf(), order, picked, pin_only, elsewhere, has_ends: !ends.is_empty(), members })
+    /// The full train: every member, wherever it is started.
+    pub fn load(file: &Path) -> Result<Train> {
+        Ok(Self::load_with_groups(file)?.0)
     }
 
-    /// Refuse when `here` is in a project that is not in the train: started
-    /// there, the train would release others and not that one.
-    pub fn require_listed(&self, here: &Path) -> Result<()> {
-        let up = up_to_top(here)?;
-        if let Some(p) = project_in(&up)
-            && !self.members.iter().any(|m| m.root == *p)
-        {
+    fn load_with_groups(file: &Path) -> Result<(Train, Groups)> {
+        let (members, groups) = load_all(file)?;
+        let order = order(&members)?;
+        let train =
+            Train { file: file.to_path_buf(), picked: order.clone(), order, pin_only: vec![], beyond: vec![], start: None, members };
+        Ok((train, groups))
+    }
+
+    /// The train started in the product at or above `here`: it works on that
+    /// one and what it is built on. Members that pin one of these only get the
+    /// pin, the others are beyond it. `sel` narrows that down.
+    pub fn started_in(file: &Path, sel: &Select, here: &Path) -> Result<Train> {
+        let (mut train, groups) = Self::load_with_groups(file)?;
+        let members = &train.members;
+        let Some(start) = started_in(members, here)? else {
+            let list: Vec<String> = train
+                .order
+                .iter()
+                .map(|&i| &members[i])
+                .filter(|m| m.cfg.is_some())
+                .map(|m| format!("  {:<14} {}", m.name, m.root.display()))
+                .collect();
             bail!(
-                "{} is not in the train {}: use `release` without `train` for it, or start the train elsewhere",
-                Config::load(p)?.name,
-                self.file.display()
+                "{} is in no product of the train {}. The train runs up to the product it is started in: start it in \
+                 one of these directories, or with -C:\n{}",
+                std::fs::canonicalize(here)?.display(),
+                file.display(),
+                list.join("\n")
             );
+        };
+        let work = built_on(members, &train.order, start);
+        let gets_pin = |i: usize| {
+            !work.contains(&i) && members[i].pins.iter().any(|p| upstream_of(members, p).is_some_and(|u| work.contains(&u)))
+        };
+        let (reached, beyond): (Vec<usize>, Vec<usize>) =
+            train.order.iter().copied().partition(|&i| work.contains(&i) || gets_pin(i));
+        for name in sel.from.iter().chain(&sel.only).chain(&sel.pin_only) {
+            let names = expand(std::slice::from_ref(name), members, &groups, file)?;
+            if !reached.iter().any(|&i| names.contains(&members[i].name)) {
+                bail!("a train started in {} does not reach {name}: start it there", members[start].name);
+            }
         }
-        Ok(())
+        let pin_only = expand(&sel.pin_only, members, &groups, file)?;
+        let picked = select(members, &groups, file, &reached, sel)?;
+        train.pin_only =
+            reached.iter().copied().filter(|&i| !work.contains(&i) || pin_only.contains(&members[i].name)).collect();
+        (train.picked, train.beyond) = (picked, beyond);
+        train.start = Some(start);
+        Ok(train)
     }
 
     /// The picked members that are not only pinned: `--next` and `--local`
@@ -218,16 +239,22 @@ impl Train {
         self.picked.iter().copied().filter(|i| !self.pin_only.contains(i)).collect()
     }
 
-    /// Names the picked members that are left to a train started in them.
-    pub(super) fn print_elsewhere(&self, what: &str) {
-        let names: Vec<&str> = self.elsewhere.iter().map(|&i| self.members[i].name.as_str()).collect();
-        if !names.is_empty() {
-            println!("{what} only by a train started in its directory (or with -C): {}", names.join(", "));
+    /// "Started in sde: works on cuasm, sde; only pins sdk".
+    pub(super) fn print_reach(&self, pins: bool) {
+        let names = |of: &[usize]| of.iter().map(|&i| self.members[i].name.as_str()).collect::<Vec<_>>().join(", ");
+        let work = self.worked_on();
+        let start = self.start.map_or("", |i| &self.members[i].name);
+        let mut line = format!("Started in {start}: works on {}", if work.is_empty() { "nothing".into() } else { names(&work) });
+        let pinned: Vec<usize> =
+            self.picked.iter().copied().filter(|i| self.pin_only.contains(i) && self.members[*i].cfg.is_some()).collect();
+        if pins && !pinned.is_empty() {
+            line.push_str(&format!("; only pins {}", names(&pinned)));
         }
+        println!("{line}");
     }
 
     pub(super) fn selection(&self) -> Selection<'_> {
-        Selection { order: &self.order, picked: &self.picked, pin_only: &self.pin_only }
+        Selection { order: &self.order, picked: &self.picked, pin_only: &self.pin_only, beyond: &self.beyond }
     }
 
     pub(super) fn print_file(&self) {
@@ -238,30 +265,36 @@ impl Train {
     /// others, upstreams first; it is the last one. None when it is no member.
     pub(super) fn with_upstreams(self, root: &Path) -> Option<Vec<Member>> {
         let me = self.members.iter().position(|m| m.root == root)?;
-        let mut wanted = vec![me];
-        for &i in self.order.iter().rev() {
-            if wanted.contains(&i) {
-                wanted.extend(self.members[i].pins.iter().filter_map(|p| upstream_of(&self.members, p)));
-            }
-        }
+        let wanted = built_on(&self.members, &self.order, me);
         let mut members: Vec<Option<Member>> = self.members.into_iter().map(Some).collect();
-        self.order.iter().filter(|i| **i != me && wanted.contains(i)).chain([&me]).map(|&i| members[i].take()).collect()
+        wanted.into_iter().map(|i| members[i].take()).collect()
     }
 }
 
 type Groups = BTreeMap<String, Vec<String>>;
 
-/// The member whose directory is `here` or above it.
+/// The product whose directory is `here` or above it; None in a project that
+/// is no member, also one below a member's directory.
 fn started_in(members: &[Member], here: &Path) -> Result<Option<usize>> {
-    let here = std::fs::canonicalize(here)?;
-    Ok((0..members.len())
-        .filter(|&i| here.starts_with(&members[i].root))
-        .max_by_key(|&i| members[i].root.components().count()))
+    let up = up_to_top(here)?;
+    let project = project_in(&up);
+    Ok(members.iter().position(|m| m.cfg.is_some() && project == Some(&m.root)))
 }
 
-/// The members, the groups (each checked to name members only) and the names
-/// in `pin_only`.
-fn load_all(file: &Path) -> Result<(Vec<Member>, Groups, Vec<String>)> {
+/// Member `i` and what it is built on, directly or through others, in train
+/// order; `i` is the last one.
+fn built_on(members: &[Member], order: &[usize], i: usize) -> Vec<usize> {
+    let mut wanted = vec![i];
+    for &j in order.iter().rev() {
+        if wanted.contains(&j) {
+            wanted.extend(members[j].pins.iter().filter_map(|p| upstream_of(members, p)));
+        }
+    }
+    order.iter().copied().filter(|j| wanted.contains(j)).collect()
+}
+
+/// The members and the groups, each checked to name members only.
+fn load_all(file: &Path) -> Result<(Vec<Member>, Groups)> {
     let train = read(file)?;
     let base = file
         .parent()
@@ -307,7 +340,7 @@ fn load_all(file: &Path) -> Result<(Vec<Member>, Groups, Vec<String>)> {
             }
         }
     }
-    Ok((members, train.groups, train.pin_only))
+    Ok((members, train.groups))
 }
 
 /// Member and group names as member names; an unknown name is an error.

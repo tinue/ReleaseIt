@@ -421,7 +421,6 @@ from a `release-train.yaml`:
 ```yaml
 groups:                             # names for sets of members, for --only, --skip, --pin-only
   emulators: [calc-u-1600, calc-u-1403]
-pin_only: [emulators]               # only re-pinned, unless the train is started in one of them
 members:
   - { name: cuasm, path: ../Calc-U-Asm }
   - { name: sde, path: ../../sharp/common/Sharp-Data-Exchange }
@@ -433,7 +432,7 @@ members:
     pins: [ … ]                     # as in release.yaml
 ```
 
-It can be started from any member, or with `-C DIR`. The file is the one of `-f FILE`; else a
+The file is the one of `-f FILE`; else a
 `release-train.yaml` in the directory or above it, up to the repository's top;
 else the one the project's `release.yaml` names, relative to itself:
 
@@ -445,15 +444,15 @@ A pin's upstream is the member whose origin is `repo` (or `remote`) and whose
 `tag_prefix` matches; it goes first. Pins to projects outside the train are
 left alone; a cycle is an error naming its members.
 
-The options are the single project's, for every member, upstreams first:
+The options are the single project's, for every member the train works on, upstreams first:
 
 | | |
 |---|---|
 | `release train` | pre-releases; each pin to a member goes to its `-pre`, at the commit the tag names now |
 | `release train --rc` | release candidates, pinned the same way |
 | `release train --release` | the candidates released: re-pinned to the upstreams' releases, built again if that changed them, promoted |
-| `release train --next` | the next version of every released member |
-| `release train --local` | the members built from their checkouts |
+| `release train --next` | the next version of those that are released |
+| `release train --local` | built from their checkouts |
 | `release train status` | how the train and each member stand ([below](#how-it-stands-release-status)) |
 
 A downstream of a member in the train is therefore built twice, as the candidate
@@ -464,23 +463,38 @@ what was built.
 `--pin-only M…` re-pins members (commit, push) and releases none of them. All
 take member names, all but `--from` also group names.
 
-**Products at the end.** Several products may end the train, each with its own
-version, and mostly only one of them is to be released. With them in `pin_only:`
-(members or groups) it matters where the train is started:
+**Where it starts is where it ends.** The train runs up to the product it is
+started in (its directory, below it, or `-C DIR`):
 
-| started in | the members before | that product | the others in `pin_only` |
-|---|---|---|---|
-| one of them, or below its directory | as the option says | as the option says | only re-pinned |
-| anywhere else | as the option says | | only re-pinned |
+- it **works on** that product and what it is built on, directly or through others,
+  upstreams first;
+- every other member that pins one of these **gets the pin** and stays as it is:
+  no build, no release;
+- what comes after that is not touched.
 
-`--next` starts no version of those that are only re-pinned, and `--local` does
-not build them: `release -C products/calc-u-1600 train --local` builds that one
-and the members before. `--only` does not change this. `--skip` leaves a product
-out altogether, also its re-pin. `release train status` judges the train as
-started where it is called.
+With cuasm ← sde ← the emulators, and cuasm ← sdk:
 
-Started in a project with a `release.yaml` that the train file does not list,
-the train refuses (except `status`, or with `-f`).
+| started in | works on | only pins |
+|---|---|---|
+| cuasm | cuasm | sde, sdk |
+| sde | cuasm, sde | sdk, calc-u-1600, calc-u-1403 |
+| sdk | cuasm, sdk | sde |
+| calc-u-1403 | cuasm, sde, calc-u-1403 | sdk, calc-u-1600 |
+
+A pin is made right after the last upstream the train works on, before the next
+product is built. A product that is released already, by the train or by hand,
+still hands on its pins: they are then all that is left to do for it. A member on
+dev branches that is released needs its next version before it can take a pin;
+until then the train does not start.
+
+`--next` and `--local` only concern the members the train works on: to build an
+emulator against a changed cuasm, start `--local` in that emulator. `--from`,
+`--only`, `--skip` and `--pin-only` choose among the members the train reaches;
+to name another one is an error. `release train status` always shows the full
+train, wherever it is called.
+
+Started outside its products (above them, in a project it does not list, in a
+member without releases) the train refuses, except for `status`.
 
 **The plan.** Before it changes anything the train reads all members and decides
 what each does. `--dry-run` prints that plan. Members that are released or
@@ -506,7 +520,7 @@ and lists every problem at once, when
 - a member's `--release` was interrupted (`train --release` finishes it).
 
 It asks before each member (`-y` answers yes). After a failure, run the same
-command again: everything is read from the repositories, so it goes on where it
+command again in the same directory: everything is read from the repositories, so it goes on where it
 stopped. After `--release` it asks once whether to start the next versions;
 under `-y` it only names the command.
 
@@ -514,8 +528,8 @@ A `release: false` member is never changed: after `--release` the train prints
 its pins' update commands, to be run within its own publishing procedure (a
 website that publishes on push).
 
-**Building locally.** `release train --local` builds the members' checkouts as
-they are, whatever their state, to try a change in an upstream with its
+**Building locally.** `release train --local` builds the checkouts of the
+product it is started in and of what that is built on, as they are, whatever their state, to try a change in an upstream with its
 downstreams before any release. Per member: each pin's `local` command, with
 `{path}` the upstream member's absolute path (pins to projects outside the train
 have none), then the member's `local_build` commands, all from its root. It

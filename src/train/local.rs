@@ -1,7 +1,7 @@
 //! `release train --local`, and `release --local` for one project.
 
 use super::facts;
-use super::file::{Select, Train, find, upstream_of};
+use super::file::{Train, find, upstream_of};
 use super::plan::{Mode, plan};
 use crate::config::Config;
 use crate::git::{self, Strictness};
@@ -10,13 +10,13 @@ use crate::ui::Ui;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 
-/// `release train --local`: the members built from their checkouts, upstreams
-/// first, whatever their state: trying a change needs no new version yet.
+/// `release train --local`: the product it is started in and what that is
+/// built on, built from their checkouts, upstreams first, whatever their state: trying a change needs no new version yet.
 pub fn local(train: &Train, ui: &Ui, level: Strictness) -> Result<()> {
     train.print_file();
+    train.print_reach(false);
     let work = train.worked_on();
     require(train, &work, level)?;
-    train.print_elsewhere("Built");
     let mut built = Vec::new();
     for i in work {
         let steps = steps(train, i)?;
@@ -59,7 +59,7 @@ pub fn local_one(root: &Path, cfg: &Config, ui: &Ui, level: Strictness) -> Resul
         require_one(root, &cfg.name, level)?;
         return build(root, &cfg.local_build, ui);
     }
-    let train = Train::load(&find(root)?, &Select::default(), root)?;
+    let train = Train::load(&find(root)?)?;
     train.print_file();
     let here = std::fs::canonicalize(root)?;
     let Some(me) = train.members.iter().position(|m| m.root == here) else {

@@ -2,6 +2,10 @@
 
 ## [0.8.0] - work in progress
 
+- **The train runs up to the product it is started in**, for every product, not only those at its end: it works on that one and what it is built on. Other members that pin one of these only get the pin, right after that upstream; what comes after them is not touched. `--next` and `--local` work on the same products. `release train status` always shows the full train.
+- **`pin_only:` in `release-train.yaml` is gone**: this follows from the pins. Remove it; a file that still has it is refused.
+- **`release train` refuses to start outside its products**, such as above them or in a member without releases, also with `-f`. `--from`, `--only` and `--pin-only` refuse a member the train does not reach.
+
 ## [0.7.0] - 2026-12-18
 
 - **`release status` shows the tag `simplified`**: `ok`, or how many commits it is behind; `release train status` does so for every member. It does not change the exit code.

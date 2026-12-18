@@ -107,9 +107,9 @@ enum Cmd {
         name: String,
         tag: Option<String>,
     },
-    /// The projects of a release-train.yaml in the order of their pins; without
-    /// an option: pre-releases. The train file's `pin_only` members are only
-    /// re-pinned, except the one the train is started in (or with -C).
+    /// The projects of a release-train.yaml in the order of their pins, up to the
+    /// one the train is started in (or with -C); without an option: pre-releases.
+    /// Other projects that pin one of these are re-pinned, not released.
     Train {
         #[command(subcommand)]
         action: Option<TrainAction>,
@@ -138,10 +138,10 @@ struct TrainMode {
     /// Release the candidates, each pinned to its upstreams' releases.
     #[arg(long)]
     release: bool,
-    /// Start the next version of every released member.
+    /// Start the next version of those that are released.
     #[arg(long)]
     next: bool,
-    /// Build the members from their checkouts: no git, no GitHub.
+    /// Build them from their checkouts: no git, no GitHub.
     #[arg(long)]
     local: bool,
 }
@@ -189,10 +189,8 @@ fn run_train(
     select: &train::Select,
     file: Option<&Path>,
 ) -> Result<()> {
-    let load = || -> Result<train::Train> {
-        let file = file.map_or_else(|| train::find(Path::new(".")), |f| Ok(f.to_path_buf()))?;
-        train::Train::load(&file, select, Path::new("."))
-    };
+    let here = Path::new(".");
+    let find = || file.map_or_else(|| train::find(here), |f| Ok(f.to_path_buf()));
     let optioned = mode.rc || mode.release || mode.next || mode.local;
     anyhow::ensure!(!mark_simplified || mode.rc || mode.release, "--mark-simplified goes with --rc or --release");
     match action {
@@ -211,16 +209,13 @@ fn run_train(
                 select.from.is_none() && select.only.is_empty() && select.skip.is_empty() && select.pin_only.is_empty(),
                 "release train status shows the whole train: no --from, --only, --skip or --pin-only"
             );
-            return done(train::status(&load()?)?);
+            return done(train::status(&train::Train::load(&find()?)?)?);
         }
         None => {}
     }
     anyhow::ensure!(level == Strictness::None || mode.local, "--check and --strict go with --local");
     anyhow::ensure!(select.pin_only.is_empty() || !(mode.next || mode.local), "--pin-only goes with a pre-release, --rc or --release");
-    let train = load()?;
-    if file.is_none() {
-        train.require_listed(Path::new("."))?;
-    }
+    let train = train::Train::started_in(&find()?, select, here)?;
     if mode.local {
         train::local(&train, ui, level)
     } else if mode.next {

@@ -36,7 +36,7 @@ pub enum Action {
     Release,
     /// Finish a release that was interrupted.
     FinishRelease,
-    /// `--pin-only`: no release.
+    /// Only its pins: no release.
     Pin,
     /// No release of its own: its re-pins are only named.
     Tell,
@@ -78,6 +78,8 @@ pub struct Selection<'a> {
     pub order: &'a [usize],
     pub picked: &'a [usize],
     pub pin_only: &'a [usize],
+    /// Not reached from where the train is started: as if not in the train.
+    pub beyond: &'a [usize],
 }
 
 /// What a member offers its downstreams in this train.
@@ -97,10 +99,29 @@ enum Offer {
 pub fn plan(facts: &[Facts], mode: Mode, sel: &Selection) -> Plan {
     let mut p = Plan::default();
     let mut offers: Vec<Offer> = vec![Offer::Nothing(None); facts.len()];
-    for &i in sel.order {
+    for &i in sel.order.iter().filter(|i| !sel.beyond.contains(i)) {
         offers[i] = member(facts, mode, sel, i, &offers, &mut p);
     }
+    p.steps.sort_by_key(|s| turn(facts, sel, s));
     p
+}
+
+/// When a step is carried out: in train order, but a member that only gets its
+/// pins gets them right after the last upstream the train works on. Should the
+/// next product fail, the pins are made.
+fn turn(facts: &[Facts], sel: &Selection, s: &Step) -> (Option<usize>, bool) {
+    let place = |i: usize| sel.order.iter().position(|&o| o == i);
+    let last = facts[s.member]
+        .pins
+        .iter()
+        .filter_map(|p| p.up)
+        .filter(|u| sel.picked.contains(u) && !sel.pin_only.contains(u))
+        .filter_map(place)
+        .max();
+    match last {
+        Some(_) if s.action == Action::Pin => (last, true),
+        _ => (place(s.member), false),
+    }
 }
 
 /// Decide for member `i`; its upstreams are decided.
@@ -460,7 +481,7 @@ pub(super) mod tests {
     fn without(f: &[Facts], mode: Mode, skip: &[usize]) -> Plan {
         let order: Vec<usize> = (0..f.len()).collect();
         let picked: Vec<usize> = order.iter().copied().filter(|i| !skip.contains(i)).collect();
-        plan(f, mode, &Selection { order: &order, picked: &picked, pin_only: &[] })
+        plan(f, mode, &Selection { order: &order, picked: &picked, pin_only: &[], beyond: &[] })
     }
 
     fn all(f: &[Facts], mode: Mode) -> Plan {
@@ -680,11 +701,42 @@ pub(super) mod tests {
         assert_eq!(p.steps[3], Step { member: 3, pins: vec![(0, "v1.1.0".into())], action: Action::Tell, tag: None });
     }
 
+    /// cuasm <- sde <- emu and cuasm <- sdk, started in sde (`emu`, `sdk` only
+    /// get their pin) or in cuasm (`sde`, `sdk` do; `emu` is beyond).
+    #[test]
+    fn pins_go_before_the_next_product_and_no_further() {
+        let mut f = candidates();
+        f.push(facts("sdk", version("1.1.0", Open), vec![on(0, "v1.0.0")]));
+        let order = [0, 1, 2, 3];
+        let p = plan(&f, Mode::Release, &Selection { order: &order, picked: &order, pin_only: &[2, 3], beyond: &[] });
+        assert!(p.problems.is_empty(), "{p:?}");
+        assert_eq!(members(&p), [0, 3, 1, 2]);
+
+        let from_cuasm = Selection { order: &order, picked: &[0, 1, 3], pin_only: &[1, 3], beyond: &[2] };
+        let p = plan(&f, Mode::Release, &from_cuasm);
+        assert_eq!(members(&p), [0, 1, 3]);
+        assert!(p.skipped.is_empty() && p.warnings.is_empty() && p.problems.is_empty(), "{p:?}");
+
+        // Released by hand, its next version started or not: its pins are left.
+        for (phase, number) in [(Released, "1.1.0"), (Empty, "1.2.0")] {
+            f[0].version = Some(Version { last_final: Some("v1.1.0".into()), ..version(number, phase) });
+            for mode in [Mode::Pre, Mode::Rc, Mode::Release] {
+                let p = plan(&f, mode, &from_cuasm);
+                assert!(p.problems.is_empty(), "{p:?}");
+                assert_eq!(members(&p), [1, 3]);
+                assert!(p.steps.iter().all(|s| s.action == Action::Pin && s.pins == [(0, "v1.1.0".to_string())]), "{p:?}");
+            }
+        }
+        // A released one has no branch to take the pin.
+        v(&mut f, 3).phase = Released;
+        assert!(plan(&f, Mode::Pre, &from_cuasm).problems[0].1.contains("start its next version before pinning it"));
+    }
+
     #[test]
     fn pin_only() {
         let f = candidates();
         let order = [0, 1, 2];
-        let p = plan(&f, Mode::Release, &Selection { order: &order, picked: &order, pin_only: &[1] });
+        let p = plan(&f, Mode::Release, &Selection { order: &order, picked: &order, pin_only: &[1], beyond: &[] });
         assert_eq!(p.steps[1], Step { member: 1, pins: vec![(0, "v1.1.0".into())], action: Action::Pin, tag: None });
         // What is below it would be released on a pre-release.
         assert!(p.problem_lines(&f)[0].contains("emu: pin p1 is on v1.1.0-pre"), "{p:?}");
