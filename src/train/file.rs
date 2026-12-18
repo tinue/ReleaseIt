@@ -74,6 +74,44 @@ pub(super) fn repo_of(url: &str) -> Option<String> {
     )
 }
 
+/// The train file for the project or directory `dir`: a release-train.yaml in
+/// it or above it, up to the repository's top, or else the one `train:` of
+/// the project's release.yaml names, which must list the project.
+pub fn find(dir: &Path) -> Result<PathBuf> {
+    let here = std::fs::canonicalize(dir).with_context(|| format!("no directory {}", dir.display()))?;
+    let top = sh::try_capture("git", &["-C", sh::path_str(&here)?, "rev-parse", "--show-toplevel"])
+        .and_then(|t| std::fs::canonicalize(t).ok())
+        .unwrap_or_else(|| here.clone());
+    let up: Vec<&Path> = here.ancestors().take_while(|d| d.starts_with(&top)).collect();
+    if let Some(d) = up.iter().find(|d| d.join(FILE_NAME).is_file()) {
+        return Ok(if *d == here { dir.join(FILE_NAME) } else { d.join(FILE_NAME) });
+    }
+    let project = up.iter().find(|d| d.join(crate::config::FILE_NAME).is_file());
+    let named = match project {
+        Some(p) => Config::load(p)?.train.map(|t| (*p, t)),
+        None => None,
+    };
+    let Some((project, train)) = named else {
+        bail!(
+            "no {FILE_NAME} here or above, up to the repository's top, and no `train:` in a release.yaml that names one.\n  \
+             Give it with -f FILE."
+        );
+    };
+    let file = std::fs::canonicalize(project.join(&train))
+        .with_context(|| format!("{}: train: {} does not exist", project.join(crate::config::FILE_NAME).display(), train.display()))?;
+    let base = file.parent().unwrap_or(Path::new("/"));
+    let listed = read(&file)?.members.iter().any(|m| std::fs::canonicalize(base.join(&m.path)).is_ok_and(|p| p == project));
+    if !listed {
+        bail!("{}: `train:` leads to {}, which does not list this project", project.join(crate::config::FILE_NAME).display(), file.display());
+    }
+    Ok(file)
+}
+
+fn read(file: &Path) -> Result<TrainFile> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    serde_yaml_ng::from_str(&text).with_context(|| format!("invalid {}", file.display()))
+}
+
 /// Which members to work on, as given: names of members and groups.
 #[derive(Debug, Default, Clone, clap::Args)]
 pub struct Select {
@@ -120,10 +158,7 @@ impl Train {
 pub(super) type Groups = BTreeMap<String, Vec<String>>;
 
 pub(super) fn load_all(file: &Path) -> Result<(Vec<Member>, Groups)> {
-    let text =
-        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
-    let train: TrainFile =
-        serde_yaml_ng::from_str(&text).with_context(|| format!("invalid {}", file.display()))?;
+    let train = read(file)?;
     let base = file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

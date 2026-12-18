@@ -105,7 +105,8 @@ enum Cmd {
         mode: TrainMode,
         #[command(flatten)]
         select: train::Select,
-        /// The train file (default: release-train.yaml in the current directory).
+        /// The train file (default: release-train.yaml here or above, or the one
+        /// `train:` in release.yaml names).
         #[arg(long, short = 'f', global = true, value_name = "FILE")]
         file: Option<PathBuf>,
     },
@@ -160,8 +161,12 @@ fn run_train(
     mode: &TrainMode,
     level: Strictness,
     select: &train::Select,
-    file: &Path,
+    file: Option<&Path>,
 ) -> Result<()> {
+    let load = || -> Result<train::Train> {
+        let file = file.map_or_else(|| train::find(Path::new(".")), |f| Ok(f.to_path_buf()))?;
+        train::Train::load(&file, select)
+    };
     let optioned = mode.rc || mode.release || mode.next || mode.local;
     match action {
         Some(TrainAction::Run { rest }) if rest.iter().any(|a| a == "--pre") => {
@@ -174,13 +179,13 @@ fn run_train(
         Some(TrainAction::Local { .. }) => bail!("`release train local` is now `release train --local`"),
         Some(TrainAction::Status) => {
             anyhow::ensure!(!optioned, "release train status takes no mode option");
-            return train::status(&train::Train::load(file, select)?);
+            return train::status(&load()?);
         }
         None => {}
     }
     anyhow::ensure!(level == Strictness::None || mode.local, "--check and --strict go with --local");
     anyhow::ensure!(select.pin_only.is_empty() || !(mode.next || mode.local), "--pin-only goes with a pre-release, --rc or --release");
-    let train = train::Train::load(file, select)?;
+    let train = load()?;
     if mode.local {
         train::local(&train, ui, level)
     } else if mode.next {
@@ -203,9 +208,8 @@ fn real_main() -> Result<()> {
         if let Some(d) = &cli.dir {
             std::env::set_current_dir(d)?;
         }
-        let file = file.clone().unwrap_or_else(|| PathBuf::from(train::FILE_NAME));
         let ui = ui::Ui { dry_run: cli.dry_run, yes: cli.yes };
-        return run_train(&ui, action.as_ref(), mode, cli.check_level(), select, &file);
+        return run_train(&ui, action.as_ref(), mode, cli.check_level(), select, file.as_deref());
     }
     let root = sh::enter_repo_root(cli.dir.as_deref())?;
     let cfg = config::Config::load(&root)?;

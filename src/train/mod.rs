@@ -38,7 +38,7 @@ mod local;
 pub mod plan;
 mod run;
 
-pub use file::{FILE_NAME, Select, Train};
+pub use file::{FILE_NAME, Select, Train, find};
 pub use local::local;
 pub use plan::Mode;
 pub use run::{next, run, status};

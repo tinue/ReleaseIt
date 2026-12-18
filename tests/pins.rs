@@ -510,6 +510,40 @@ fn work_after_a_release_is_not_left_out_silently() {
     assert!(w.fails(&base, &["--yes", "train"]).contains("but origin has dev-0.1.1 already"));
 }
 
+/// Started anywhere in the train it is the same train: above, from a product
+/// directory, and through `train:` from another repository.
+#[test]
+fn the_train_file_is_found_from_every_member() {
+    let w = World::new();
+    let work = vendored_products(&w);
+    let file = "members:\n  - { name: a, path: products/a }\n  - { name: b, path: products/b }\n  - { name: up, path: ../up }\n";
+    fs::write(work.join("release-train.yaml"), file).unwrap();
+    let up = w.path("up");
+    let train = |path: &str| {
+        let yaml = fs::read_to_string(up.join("release.yaml")).unwrap();
+        let yaml: String = yaml.lines().filter(|l| !l.starts_with("train:")).map(|l| format!("{l}\n")).collect();
+        fs::write(up.join("release.yaml"), format!("{yaml}train: {path}\n")).unwrap();
+    };
+    assert!(w.fails(&up, &["train", "status"]).contains("Give it with -f FILE"));
+    train("../mono/release-train.yaml");
+    let expected: Vec<String> = w.ok(&work, &["train", "status"]).lines().skip(1).map(String::from).collect();
+    assert!(expected[0].starts_with("up  ("), "{expected:?}");
+    for dir in [work.join("products/a"), work.join("vendor/lib"), up.clone()] {
+        let out = w.ok(&dir, &["train", "status"]);
+        assert!(out.lines().next().unwrap().ends_with("/mono/release-train.yaml"), "{out}");
+        assert_eq!(out.lines().skip(1).collect::<Vec<_>>(), expected);
+    }
+    w.ok(w.tmp.path(), &["-C", "up", "train", "status"]);
+
+    // Wrong ways.
+    train("../nowhere.yaml");
+    assert!(w.fails(&up, &["train", "status"]).contains("train: ../nowhere.yaml does not exist"));
+    fs::write(w.path("other.yaml"), "members:\n  - { name: a, path: mono/products/a }\n").unwrap();
+    train("../other.yaml");
+    assert!(w.fails(&up, &["train", "status"]).contains("other.yaml, which does not list this project"));
+    w.ok(&up, &["train", "status", "-f", "../mono/release-train.yaml"]);
+}
+
 #[test]
 fn the_old_forms_name_the_new_ones() {
     let w = World::new();
