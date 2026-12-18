@@ -48,6 +48,7 @@ fn release(m: &Member, args: &[&str], ui: &Ui) -> Result<()> {
 pub fn run(train: &Train, ui: &Ui, mode: Mode, mark: bool) -> Result<()> {
     gh::require_login()?;
     train.print_file();
+    train.print_reach(true);
     let mut facts = facts::collect(&train.members)?;
     if mark {
         // The tags are moved, so they need not be current.
@@ -55,7 +56,6 @@ pub fn run(train: &Train, ui: &Ui, mode: Mode, mark: bool) -> Result<()> {
     }
     let plan = plan::plan(&facts, mode, &train.selection());
     print_plan(&facts, &plan, mode);
-    train.print_elsewhere("Released");
     if !plan.problems.is_empty() {
         let list: Vec<String> = plan.problem_lines(&facts).iter().map(|p| format!("  {p}")).collect();
         bail!("the train does not start; nothing was changed:\n{}", list.join("\n"));
@@ -65,11 +65,9 @@ pub fn run(train: &Train, ui: &Ui, mode: Mode, mark: bool) -> Result<()> {
         return Ok(());
     }
     let again = format!(
-        "`release train{}{}` again{} goes on from there",
+        "`release train{}{}` again, in the same directory, goes on from there",
         mode.args(),
-        if mark { " --mark-simplified" } else { "" },
-        // Elsewhere it would release other members.
-        if train.has_ends { ", in the same directory," } else { "" }
+        if mark { " --mark-simplified" } else { "" }
     );
     for s in &plan.steps {
         let m = &train.members[s.member];
@@ -193,7 +191,7 @@ fn offer_next(train: &Train, plan: &Plan, ui: &Ui) -> Result<()> {
         return Ok(());
     }
     if ui.yes {
-        println!("Their next versions are not started under --yes:  release train --next");
+        println!("Their next versions are not started under --yes:  release train --next  (in the same directory)");
         return Ok(());
     }
     let names: Vec<&str> = done.iter().map(|m| m.name.as_str()).collect();
@@ -209,9 +207,9 @@ fn offer_next(train: &Train, plan: &Plan, ui: &Ui) -> Result<()> {
 pub fn next(train: &Train, ui: &Ui) -> Result<()> {
     gh::require_login()?;
     train.print_file();
+    train.print_reach(false);
     let facts = facts::collect(&train.members)?;
     let mut start = Vec::new();
-    train.print_elsewhere("Started");
     for i in train.worked_on() {
         match facts[i].version.as_ref().map(|v| v.phase) {
             Some(Phase::Released) => start.push(i),
@@ -220,7 +218,7 @@ pub fn next(train: &Train, ui: &Ui) -> Result<()> {
     }
     let names: Vec<&str> = start.iter().map(|&i| facts[i].name.as_str()).collect();
     if names.is_empty() {
-        println!("No member is released: no next version to start.");
+        println!("None of them is released: no next version to start.");
         return Ok(());
     }
     println!("Next version: {}", names.join(", "));

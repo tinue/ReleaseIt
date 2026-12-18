@@ -4,7 +4,7 @@
 //! `plan` that `release train` starts from. Changes nothing.
 
 use super::facts::{self, Facts, Pin, Version};
-use super::file::{Member, Select, Train, find_if_any};
+use super::file::{Member, Train, find_if_any};
 use super::plan::{Mode, Plan, newer, number, plan};
 use crate::config::Config;
 use crate::git::Strictness;
@@ -20,7 +20,7 @@ use std::path::Path;
 pub fn status_one(root: &Path) -> Result<bool> {
     gh::require_login()?;
     let here = std::fs::canonicalize(root)?;
-    let train = find_if_any(&here)?.map(|f| Train::load(&f, &Select::default(), &here)).transpose()?;
+    let train = find_if_any(&here)?.map(|f| Train::load(&f)).transpose()?;
     let members = match train.and_then(|t| t.with_upstreams(&here)) {
         Some(members) => members,
         None => {
@@ -35,8 +35,8 @@ pub fn status_one(root: &Path) -> Result<bool> {
     Ok(report.in_order(me))
 }
 
-/// `release train status`: the train, then every member. Whether the train
-/// could start and every member is in order.
+/// `release train status`: the full train, wherever it is started, then every
+/// member. Whether the train could start and every member is in order.
 pub fn status(train: &Train) -> Result<bool> {
     gh::require_login()?;
     train.print_file();
