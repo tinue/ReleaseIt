@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.8.0] - work in progress
+## [0.8.0] - 2026-12-18
 
 - **The train runs up to the product it is started in**, for every product, not only those at its end: it works on that one and what it is built on. Other members that pin one of these only get the pin, right after that upstream; what comes after them is not touched. `--next` and `--local` work on the same products. `release train status` always shows the full train.
 - **`pin_only:` in `release-train.yaml` is gone**: this follows from the pins. Remove it; a file that still has it is refused.
