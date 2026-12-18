@@ -1,5 +1,7 @@
 # Changelog
 
+## [0.8.0] - work in progress
+
 ## [0.7.0] - 2026-12-18
 
 - **`release status` shows the tag `simplified`**: `ok`, or how many commits it is behind; `release train status` does so for every member. It does not change the exit code.
