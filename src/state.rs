@@ -278,6 +278,18 @@ pub fn reopen_subject(version: &str) -> String {
     format!("Reopen {version} CHANGELOG entry")
 }
 
+pub fn pin_subject(pin: &str, tag: &str) -> String {
+    format!("Pin {pin} to {tag}")
+}
+
+/// A commit ReleaseIt makes: bookkeeping, or a re-pin.
+pub fn is_own_commit(subject: &str) -> bool {
+    let pins_a_version = |s: &str| {
+        s.rsplit_once(" to ").and_then(|(_, tag)| pins::version_of(&tag[tag.rfind('v')?..], "")).is_some()
+    };
+    is_bookkeeping(subject) || subject.strip_prefix("Pin ").is_some_and(pins_a_version)
+}
+
 /// A commit ReleaseIt makes on its own (`--next`, `--rc`, `--reopen`).
 fn is_bookkeeping(subject: &str) -> bool {
     (subject.starts_with("Bump ") && subject.contains("version to "))
@@ -297,9 +309,16 @@ mod tests {
             date_subject("1.1.0", "2026-12-18"),
             reopen_subject("1.1.0"),
         ] {
-            assert!(is_bookkeeping(&s), "{s}");
+            assert!(is_bookkeeping(&s) && is_own_commit(&s), "{s}");
         }
         assert!(!is_bookkeeping("Fix the version check"));
+        // A re-pin is work for the release notes, but none to simplify.
+        for s in [pin_subject("up", "v1.0.0"), pin_subject("up", "up-v1.0.0-pre")] {
+            assert!(is_own_commit(&s) && !is_bookkeeping(&s), "{s}");
+        }
+        for s in ["Pin the header to the top", "Pin the header to every view", "Move up to v1.0.0", ""] {
+            assert!(!is_own_commit(s), "{s}");
+        }
     }
 
     #[test]

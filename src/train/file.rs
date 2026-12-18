@@ -172,7 +172,7 @@ impl Train {
     }
 
     pub(super) fn selection(&self) -> Selection<'_> {
-        Selection { order: &self.order, picked: &self.picked, pin_only: &self.pin_only }
+        Selection { order: &self.order, picked: &self.picked, pin_only: &self.pin_only, mark_simplified: false }
     }
 
     pub(super) fn print_file(&self) {

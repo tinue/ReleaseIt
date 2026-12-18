@@ -33,7 +33,8 @@ the 1Password CLI `op` (`brew install 1password-cli`, with *Integrate with
 
 ```
 release                 pre-release: build, publish/update GitHub pre-release vX.Y.Z-pre
-release --rc            release candidate: date the CHANGELOG entry, then as above
+release --rc            release candidate: date the CHANGELOG entry, then as above;
+                        wants the local tag `simplified` to be current
 release --reopen        undo --rc: the CHANGELOG entry is open again
 release --release       promote vX.Y.Z-pre to vX.Y.Z in place
 release --next          start the next cycle: cut dev-X.Y.Z from main, bump the version
@@ -95,6 +96,13 @@ exits 0. What counts is origin, the GitHub release and the CHANGELOG:
    the dated header goes back to `- <wip_marker>`, committed and pushed. The
    `-pre` tag and pre-release stay; the next `release` re-cuts them. Refused
    once `vX.Y.Z` exists.
+   **The tag `simplified`** says how far the code was simplified. `--rc`
+   refuses, before it changes anything, unless that tag is current: on HEAD, or
+   with only ReleaseIt's own commits after it (dates, version bumps, re-pins).
+   It looks at nothing but the tag, which is local, never pushed, and one for
+   the whole repository. After simplifying, move it with
+   `git tag -f simplified HEAD`. `release --rc --mark-simplified` goes on
+   without: it moves the tag to the candidate's commit itself.
 3. **`release --release`**, once the release candidate is good. Requires the
    CHANGELOG entry to be dated and the pre-release to exist (with assets, if
    the project has build steps).
@@ -111,7 +119,8 @@ exits 0. What counts is origin, the GitHub release and the CHANGELOG:
 4. **`release --next [--version X.Y.Z]`**: from main, cut
    `dev-<next>` (default bump per config), bump the version file, run
    `after_bump`, insert a new `## [<next>] - <wip_marker>` section, commit,
-   push. Commits made on the old branch after the release are not on the new
+   push, and move the local tag `simplified` there: the squash-merge left the
+   old one outside the new branch's history. Commits made on the old branch after the release are not on the new
    one; `--next` names the `git cherry-pick` that brings them over. Without
    `--version`, a version that is started already is left alone.
    If the checkout is listed in `~/Development/1-ProjectList/repositories.yaml`
@@ -316,7 +325,9 @@ With `branching: trunk`:
   moved on since (another product's work), then retargets the GitHub release
   as usual.
 - `--next` cuts no branch: it bumps the version on the branch it runs on and
-  commits "Bump <name> version to X.Y.Z".
+  commits "Bump <name> version to X.Y.Z". The tag `simplified` moves along only
+  if it was current: otherwise commits after it, maybe another product's, are
+  still to be simplified.
 - A patch of an older version runs on a maintenance branch cut from its
   release tag (`git switch -c calc-u-59/2.4.x calc-u-59-v2.4.0`).
 
@@ -464,6 +475,8 @@ and lists every problem at once, when
 - `--release`: a member has no finished candidate of what it is now. Only a
   re-pin by an earlier, stopped `--release` may have changed it;
 - `--rc`, `--release`: a pin to a project outside the train is a `-pre`, or its tag is gone;
+- `--rc`, `--release`: the tag `simplified` of a member that is built is not
+  current. `--mark-simplified` moves the tags instead, as for one project;
 - a pin would name a `-pre` and has no `read.commit`;
 - a member's `--release` was interrupted (`train --release` finishes it).
 

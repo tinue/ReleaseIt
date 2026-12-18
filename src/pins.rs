@@ -359,11 +359,11 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
         .update
         .replace("{tag}", &tag)
         .replace("{commit}", &commit);
+    let subject = crate::state::pin_subject(&pin.name, &tag);
     if ui.dry_run {
         println!("[dry-run] {cmd}");
         println!(
-            "[dry-run] would commit \"Pin {} to {tag}\" and push",
-            pin.name
+            "[dry-run] would commit \"{subject}\" and push"
         );
         return Ok(Some(tag));
     }
@@ -424,7 +424,7 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
             "commit",
             "-q",
             "-m",
-            &format!("Pin {} to {tag}", pin.name),
+            &subject,
         ],
     )?;
     sh::run("git", &["-C", root_s, "push", "-q"])?;

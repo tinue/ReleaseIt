@@ -5,6 +5,7 @@
 //! Plain `release` never touches the CHANGELOG, so more entries can follow.
 //! `--rc` first stamps today's date on the version's open CHANGELOG header
 //! (commit + push) — this happens once; a real date is never overwritten.
+//! It refuses while the tag `simplified` is not current.
 
 use crate::build::{self, Phase};
 use crate::changelog;
@@ -13,12 +14,23 @@ use crate::ctx::Ctx;
 use crate::git::{self, StashGuard};
 use crate::state::{Pre, date_subject};
 use crate::ui;
-use crate::{appstore, gh, install, sh};
+use crate::{appstore, gh, install, sh, simplified};
 use anyhow::{Context, Result, bail};
 
-/// `pre_pins`: the release train makes a candidate whose upstreams are
-/// candidates too; `--release` still refuses it until it is re-pinned.
-pub fn run(ctx: &Ctx, rc: bool, pre_pins: bool) -> Result<()> {
+/// The options of `--rc`.
+#[derive(Clone, Copy)]
+pub struct Candidate {
+    /// The release train makes a candidate whose upstreams are candidates
+    /// too; `--release` still refuses it until it is re-pinned.
+    pub pre_pins: bool,
+    /// Move the tag `simplified` here instead of requiring it to be current.
+    pub mark_simplified: bool,
+}
+
+/// `candidate`: a release candidate (`--rc`), not a plain pre-release.
+pub fn run(ctx: &Ctx, candidate: Option<Candidate>) -> Result<()> {
+    let rc = candidate.is_some();
+    let mark = candidate.is_some_and(|c| c.mark_simplified);
     gh::require()?;
     let branch = git::current_branch()?;
     git::require_release_branch(ctx, &branch, "A pre-release")?;
@@ -33,9 +45,10 @@ pub fn run(ctx: &Ctx, rc: bool, pre_pins: bool) -> Result<()> {
         bail!("{why}.");
     }
     // A release candidate is what gets released: never against a pre-release.
-    crate::pins::guard(&ctx.root, &ctx.cfg.pins, rc && !pre_pins)?;
+    crate::pins::guard(&ctx.root, &ctx.cfg.pins, candidate.is_some_and(|c| !c.pre_pins))?;
     // --rc on an open entry makes a new commit: whatever was built is not it.
     let open = changelog::is_open(&ctx.changelog_text()?, &ctx.version, &ctx.cfg.changelog.wip_marker);
+    let mut unfinished = None;
     if !(rc && open) {
         match project.pre(&tags)? {
             Pre::Finished(commit) => {
@@ -48,9 +61,18 @@ pub fn run(ctx: &Ctx, rc: bool, pre_pins: bool) -> Result<()> {
                 );
                 return Ok(());
             }
-            Pre::Unfinished(commit) if can_resume(ctx, &commit)? => return resume(ctx, &commit),
+            Pre::Unfinished(commit) if can_resume(ctx, &commit)? => unfinished = Some(commit),
             _ => {}
         }
+    }
+    if rc
+        && !mark
+        && let Some(why) = simplified::problem(&ctx.root)?
+    {
+        bail!("no release candidate: {why}.\n  {}", simplified::remedy("release --rc"));
+    }
+    if let Some(commit) = unfinished {
+        return resume(ctx, &commit, mark);
     }
     let _stash = StashGuard::acquire(ctx)?;
     git::require_clean_index()?;
@@ -96,6 +118,9 @@ pub fn run(ctx: &Ctx, rc: bool, pre_pins: bool) -> Result<()> {
         git::short(&git::head()?)
     ))?;
 
+    if mark {
+        simplified::mark(ctx)?;
+    }
     let since = just_now();
     // -f: the -pre tag is disposable and moves to the latest pre-release commit.
     ctx.run("git", &["tag", "-f", &ctx.pre_tag])?;
@@ -132,7 +157,7 @@ fn stash_for_local_build(ctx: &Ctx) -> Result<Option<StashGuard>> {
 
 /// Finish the pre-release at `commit` an earlier `release` began: the tag is
 /// not moved and the checks, which it passed, don't run again.
-fn resume(ctx: &Ctx, commit: &str) -> Result<()> {
+fn resume(ctx: &Ctx, commit: &str, mark: bool) -> Result<()> {
     let _stash = stash_for_local_build(ctx)?;
     println!("{} {}  (pre-release tag: {})", ctx.cfg.name, ctx.version, ctx.pre_tag);
     show_plan(ctx)?;
@@ -141,6 +166,9 @@ fn resume(ctx: &Ctx, commit: &str) -> Result<()> {
         ctx.pre_tag,
         git::short(commit)
     ))?;
+    if mark {
+        simplified::mark(ctx)?;
+    }
     build_and_publish(ctx, Phase::Resume { sha: commit, since: &just_now() }, commit)
 }
 

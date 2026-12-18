@@ -4,6 +4,7 @@
 
 use super::facts::{Facts, Pin, Version};
 use crate::pins::{is_pre, supersedes};
+use crate::simplified;
 use crate::state::{Phase, Pre};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +78,8 @@ pub struct Selection<'a> {
     pub order: &'a [usize],
     pub picked: &'a [usize],
     pub pin_only: &'a [usize],
+    /// `--mark-simplified`: the tag `simplified` need not be current.
+    pub mark_simplified: bool,
 }
 
 /// What a member offers its downstreams in this train.
@@ -204,6 +207,13 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
         && let Some(why) = no_candidate(m, v)
     {
         problems.push(format!("{why}: `release train --rc` first"));
+    } else if builds
+        && mode != Mode::Pre
+        && !sel.mark_simplified
+        && let Some(why) = &v.unsimplified
+    {
+        // It is built by `--rc`, which wants the tag.
+        problems.push(format!("{why}: {}", simplified::remedy(&format!("release train{}", mode.args()))));
     }
     if mode != Mode::Pre && action != Action::FinishRelease {
         for pin in m.pins.iter().filter(|p| p.up.is_none()) {
@@ -408,6 +418,7 @@ pub(super) mod tests {
             newer_branch: None,
             unbuildable: None,
             dev: true,
+            unsimplified: None,
             dirty: vec![],
             incoming: vec![],
             wrong_branch: None,
@@ -452,7 +463,7 @@ pub(super) mod tests {
     fn without(f: &[Facts], mode: Mode, skip: &[usize]) -> Plan {
         let order: Vec<usize> = (0..f.len()).collect();
         let picked: Vec<usize> = order.iter().copied().filter(|i| !skip.contains(i)).collect();
-        plan(f, mode, &Selection { order: &order, picked: &picked, pin_only: &[] })
+        plan(f, mode, &Selection { order: &order, picked: &picked, pin_only: &[], mark_simplified: false })
     }
 
     fn all(f: &[Facts], mode: Mode) -> Plan {
@@ -571,6 +582,27 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_candidate_wants_the_simplified_tag() {
+        let mut f = chain([Open; 3]);
+        v(&mut f, 1).unsimplified = Some("2 commit(s) since".into());
+        assert!(all(&f, Mode::Pre).problems.is_empty());
+        let lines = all(&f, Mode::Rc).problem_lines(&f);
+        assert!(lines.len() == 1 && lines[0].starts_with("sde: 2 commit(s) since: "), "{lines:?}");
+        assert!(lines[0].ends_with("release train --rc --mark-simplified"), "{lines:?}");
+        let marked = Selection { order: &[0, 1, 2], picked: &[0, 1, 2], pin_only: &[], mark_simplified: true };
+        assert!(plan(&f, Mode::Rc, &marked).problems.is_empty());
+
+        // Released as it was built: cuasm. Built again on its final pins: sde.
+        let mut f = candidates();
+        for i in [0, 1] {
+            v(&mut f, i).unsimplified = Some("2 commit(s) since".into());
+        }
+        let p = all(&f, Mode::Release);
+        assert_eq!(p.problems.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1], "{p:?}");
+        assert!(all(&f, Mode::Rc).problems.is_empty(), "current already");
+    }
+
+    #[test]
     fn a_release_that_stopped_is_run_again() {
         // cuasm is released; sde is re-pinned to it, and its build failed or
         // did not start.
@@ -657,7 +689,7 @@ pub(super) mod tests {
     fn pin_only() {
         let f = candidates();
         let order = [0, 1, 2];
-        let p = plan(&f, Mode::Release, &Selection { order: &order, picked: &order, pin_only: &[1] });
+        let p = plan(&f, Mode::Release, &Selection { order: &order, picked: &order, pin_only: &[1], mark_simplified: false });
         assert_eq!(p.steps[1], Step { member: 1, pins: vec![(0, "v1.1.0".into())], action: Action::Pin, tag: None });
         // What is below it would be released on a pre-release.
         assert!(p.problem_lines(&f)[0].contains("emu: pin p1 is on v1.1.0-pre"), "{p:?}");

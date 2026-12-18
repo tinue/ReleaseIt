@@ -132,6 +132,7 @@ impl World {
         git(&work, &["add", "."]);
         git(&work, &["commit", "-q", "-m", "dev"]);
         git(&work, &["push", "-q", "-u", "origin", "dev-0.1.0"]);
+        simplified(&work);
         work
     }
 
@@ -154,6 +155,11 @@ impl World {
         assert!(!out.status.success(), "release {args:?} succeeded");
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
+}
+
+/// The code is simplified up to here.
+fn simplified(work: &Path) {
+    git(work, &["tag", "-f", "simplified"]);
 }
 
 /// A release.yaml with one pin `up` on `remote`, written into deps.txt.
@@ -296,6 +302,7 @@ fn release_refuses_what_was_not_built() {
     fs::write(work.join("late.txt"), "after the build\n").unwrap();
     git(&work, &["add", "late.txt"]);
     git(&work, &["commit", "-q", "-m", "late"]);
+    simplified(&work);
     git(&work, &["push", "-q"]);
     let err = w.fails(&work, &["--yes", "--release"]);
     assert!(
@@ -378,6 +385,32 @@ fn the_train_releases_upstreams_first() {
     assert!(out.contains("Skipped: up (0.1.1 is empty), down (0.1.1 is empty)"), "{out}");
 }
 
+/// Every member whose tag `simplified` is not current is named before
+/// anything starts. The train's own pin commits don't outdate it.
+#[test]
+fn a_train_of_candidates_wants_the_simplified_tags() {
+    let w = World::new();
+    let (up, down) = pre_train(&w);
+    let base = w.path("");
+    git(&up, &["tag", "-d", "simplified"]);
+    git(&down, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    git(&down, &["push", "-q"]);
+    let err = w.fails(&base, &["--yes", "train", "--rc"]);
+    assert!(err.contains("up: there is no local tag 'simplified'") && err.contains("down: 1 commit(s) since the tag"), "{err}");
+    assert!(!has_tag(&up, "up-v0.1.0-pre"));
+    for args in [&["train", "--mark-simplified"][..], &["train", "--next", "--mark-simplified"]] {
+        assert!(w.fails(&base, args).contains("goes with --rc or --release"));
+    }
+    w.ok(&base, &["--yes", "train", "--rc", "--mark-simplified"]);
+    for dir in [&up, &down] {
+        assert_eq!(git(dir, &["rev-parse", "simplified"]), git(dir, &["rev-parse", "HEAD"]));
+    }
+    let tag = git(&down, &["rev-parse", "simplified"]);
+    let out = w.ok(&base, &["--yes", "train", "--release"]);
+    assert!(out.contains("Released: up up-v0.1.0, down v0.1.0."), "{out}");
+    assert_eq!(git(&down, &["rev-parse", "simplified"]), tag);
+}
+
 /// The second member fails; the same command goes on there.
 #[test]
 fn a_train_that_stopped_goes_on() {
@@ -389,6 +422,7 @@ fn a_train_that_stopped_goes_on() {
         fs::write(&fail, "").unwrap();
         // A commit, so that there is something to build each time.
         git(&down, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        simplified(&down);
         git(&down, &["push", "-q"]);
         let _ = fs::remove_file(w.gh.state.join("v0.1.0-pre.json"));
         let err = w.fails(&base, mode);
@@ -614,6 +648,7 @@ fn vendored_products(w: &World) -> PathBuf {
     git(&work, &["add", "."]);
     git(&work, &["commit", "-q", "-m", "init"]);
     git(&work, &["push", "-q", "-u", "origin", "main"]);
+    simplified(&work);
     fs::write(
         w.path("release-train.yaml"),
         "members:\n  - { name: a, path: mono/products/a }\n  - { name: b, path: mono/products/b }\n  - { name: up, path: up }\n",
@@ -809,6 +844,7 @@ fn pre_train(w: &World) -> (PathBuf, PathBuf) {
     fs::write(down.join("release.yaml"), yaml).unwrap();
     git(&down, &["commit", "-q", "-am", "pin by commit"]);
     git(&down, &["push", "-q"]);
+    simplified(&down);
     let train = "members:\n  - { name: up, path: up }\n  - { name: down, path: down }\n";
     fs::write(w.path("release-train.yaml"), train).unwrap();
     (up, down)

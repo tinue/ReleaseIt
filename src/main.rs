@@ -62,6 +62,9 @@ struct Cli {
     /// With --rc: the pins may name pre-releases. For `release train --rc`.
     #[arg(long, hide = true, requires = "rc")]
     pre_pins: bool,
+    /// With --rc: move the local tag `simplified` here instead of requiring it to be current.
+    #[arg(long, requires = "rc")]
+    mark_simplified: bool,
     /// With --local: first require a checkout without uncommitted changes.
     #[arg(long, global = true, conflicts_with = "strict")]
     check: bool,
@@ -111,6 +114,10 @@ enum Cmd {
         action: Option<TrainAction>,
         #[command(flatten)]
         mode: TrainMode,
+        /// With --rc or --release: move each member's local tag `simplified` instead
+        /// of requiring it to be current.
+        #[arg(long)]
+        mark_simplified: bool,
         #[command(flatten)]
         select: train::Select,
         /// The train file (default: release-train.yaml here or above, or the one
@@ -176,6 +183,7 @@ fn run_train(
     ui: &ui::Ui,
     action: Option<&TrainAction>,
     mode: &TrainMode,
+    mark_simplified: bool,
     level: Strictness,
     select: &train::Select,
     file: Option<&Path>,
@@ -185,6 +193,7 @@ fn run_train(
         train::Train::load(&file, select)
     };
     let optioned = mode.rc || mode.release || mode.next || mode.local;
+    anyhow::ensure!(!mark_simplified || mode.rc || mode.release, "--mark-simplified goes with --rc or --release");
     match action {
         Some(TrainAction::Run { rest }) if rest.iter().any(|a| a == "--pre") => {
             bail!("`release train run --pre` is now `release train`")
@@ -213,11 +222,11 @@ fn run_train(
     } else if mode.next {
         train::next(&train, ui)
     } else if mode.release {
-        train::run(&train, ui, train::Mode::Release)
+        train::run(&train, ui, train::Mode::Release, mark_simplified)
     } else if mode.rc {
-        train::run(&train, ui, train::Mode::Rc)
+        train::run(&train, ui, train::Mode::Rc, mark_simplified)
     } else {
-        train::run(&train, ui, train::Mode::Pre)
+        train::run(&train, ui, train::Mode::Pre, false)
     }
 }
 
@@ -225,13 +234,13 @@ fn real_main() -> Result<()> {
     let cli = Cli::parse();
     let mode_flags = cli.rc || cli.reopen || cli.release || cli.next || cli.build_only || cli.local || cli.attach.is_some();
     // The train is several projects: no release.yaml of its own.
-    if let Some(Cmd::Train { action, mode, select, file }) = &cli.cmd {
+    if let Some(Cmd::Train { action, mode, mark_simplified, select, file }) = &cli.cmd {
         anyhow::ensure!(!mode_flags, "put the train's options after the subcommand: release train --rc");
         if let Some(d) = &cli.dir {
             std::env::set_current_dir(d)?;
         }
         let ui = ui::Ui { dry_run: cli.dry_run, yes: cli.yes };
-        return run_train(&ui, action.as_ref(), mode, cli.check_level(), select, file.as_deref());
+        return run_train(&ui, action.as_ref(), mode, *mark_simplified, cli.check_level(), select, file.as_deref());
     }
     let level = cli.check_level();
     anyhow::ensure!(level == Strictness::None || cli.local, "--check and --strict go with --local");
@@ -277,6 +286,7 @@ fn real_main() -> Result<()> {
     } else if cli.build_only {
         modes::build_only(&ctx)
     } else {
-        modes::pre::run(&ctx, cli.rc, cli.pre_pins)
+        let candidate = modes::pre::Candidate { pre_pins: cli.pre_pins, mark_simplified: cli.mark_simplified };
+        modes::pre::run(&ctx, cli.rc.then_some(candidate))
     }
 }

@@ -4,6 +4,9 @@
 //! (`~/Development/1-ProjectList`). Pure git + file edits, no GitHub calls. With
 //! `branching: trunk` no branch is cut: the bump is committed on main or the
 //! maintenance branch it runs on.
+//!
+//! The tag `simplified` moves to the new version's start: the squash-merge
+//! left the old one outside the new branch's history.
 
 use crate::changelog;
 use crate::config::Branching;
@@ -11,6 +14,7 @@ use crate::ctx::Ctx;
 use crate::git::{self, StashGuard, Tags};
 use crate::project_list;
 use crate::sh;
+use crate::simplified;
 use crate::state::{Phase, bump_subject};
 use crate::version::{self, VersionFile};
 use anyhow::{Result, bail};
@@ -58,6 +62,7 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
 
     commit_bump(ctx, &vf, &current, &next, &bump_subject(None, &next))?;
     ctx.run("git", &["push", "-u", "origin", &branch])?;
+    simplified::mark(ctx)?;
     project_list::record_branch(ctx, &ctx.root, &branch);
 
     if ctx.dry_run {
@@ -150,9 +155,15 @@ fn run_trunk(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     }
     let next = next_version(ctx, &current, version_override)?;
     println!("Starting {next} on {branch} (after {current})…");
+    // Nothing is squashed here: a tag that is behind stays, for the commits
+    // after it, maybe another product's, are still to be simplified.
+    let simplified = simplified::problem(&ctx.root)?.is_none();
     // Several products share this branch: the message names the product.
     commit_bump(ctx, &vf, &current, &next, &bump_subject(Some(&ctx.cfg.name), &next))?;
     ctx.run("git", &["push"])?;
+    if simplified {
+        simplified::mark(ctx)?;
+    }
     if ctx.dry_run {
         println!("Done.  [dry-run] No changes made.");
     } else {

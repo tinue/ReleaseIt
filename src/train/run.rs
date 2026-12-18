@@ -2,7 +2,7 @@
 
 use super::facts::{self, Facts};
 use super::file::{Member, Train};
-use super::plan::{self, Action, Mode, Plan, Step};
+use super::plan::{self, Action, Mode, Plan, Selection, Step};
 use crate::state::{Phase, Pre};
 use crate::ui::Ui;
 use crate::{gh, sh};
@@ -44,11 +44,12 @@ fn release(m: &Member, args: &[&str], ui: &Ui) -> Result<()> {
 }
 
 /// `release train`, `--rc` and `--release`: plan, refuse or ask, carry out.
-pub fn run(train: &Train, ui: &Ui, mode: Mode) -> Result<()> {
+/// `mark`: `--mark-simplified`.
+pub fn run(train: &Train, ui: &Ui, mode: Mode, mark: bool) -> Result<()> {
     gh::require_login()?;
     train.print_file();
     let facts = facts::collect(&train.members)?;
-    let plan = plan::plan(&facts, mode, &train.selection());
+    let plan = plan::plan(&facts, mode, &Selection { mark_simplified: mark, ..train.selection() });
     print_plan(&facts, &plan, mode);
     if !plan.problems.is_empty() {
         let list: Vec<String> = plan.problem_lines(&facts).iter().map(|p| format!("  {p}")).collect();
@@ -58,7 +59,7 @@ pub fn run(train: &Train, ui: &Ui, mode: Mode) -> Result<()> {
         println!("\n[dry-run] nothing was changed.");
         return Ok(());
     }
-    let again = format!("`release train{}` again goes on from there", mode.args());
+    let again = format!("`release train{}{}` again goes on from there", mode.args(), if mark { " --mark-simplified" } else { "" });
     for s in &plan.steps {
         let m = &train.members[s.member];
         if s.action == Action::Tell {
@@ -69,7 +70,7 @@ pub fn run(train: &Train, ui: &Ui, mode: Mode) -> Result<()> {
         if !ui.confirm(&format!("{}?", step(&facts, s, mode)))? {
             bail!("stopped before {}; {again}", m.name);
         }
-        carry_out(m, s, ui).with_context(|| format!("the train stopped at {}; once that is solved, {again}", m.name))?;
+        carry_out(m, s, ui, mark).with_context(|| format!("the train stopped at {}; once that is solved, {again}", m.name))?;
     }
     println!("\nTrain done. {}", summary(&facts, &plan, mode));
     if mode == Mode::Release {
@@ -78,17 +79,21 @@ pub fn run(train: &Train, ui: &Ui, mode: Mode) -> Result<()> {
     Ok(())
 }
 
-fn carry_out(m: &Member, s: &Step, ui: &Ui) -> Result<()> {
+fn carry_out(m: &Member, s: &Step, ui: &Ui, mark: bool) -> Result<()> {
+    let candidate = |more: &[&str]| {
+        let mark: &[&str] = if mark { &["--mark-simplified"] } else { &[] };
+        release(m, &[&["--rc"], more, mark].concat(), ui)
+    };
     for (k, tag) in &s.pins {
         release(m, &["pin", &m.pins[*k].name, tag], ui)?;
     }
     match s.action {
         Action::PreRelease => release(m, &[], ui),
         // Its pins name the upstreams' candidates, which only the train may do.
-        Action::Candidate => release(m, &["--rc", "--pre-pins"], ui),
+        Action::Candidate => candidate(&["--pre-pins"]),
         Action::Release => {
             // Builds only if the pins, its own or a shared library's, changed it.
-            release(m, &["--rc"], ui)?;
+            candidate(&[])?;
             release(m, &["--release"], ui)
         }
         Action::FinishRelease => release(m, &["--release"], ui),

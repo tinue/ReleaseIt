@@ -17,6 +17,7 @@
 - **What does not apply is skipped**: `release`, `--rc`, `--release` and `--next` on a version that is released, has no release notes yet or is already started say so, change nothing and exit 0. `--next` checks before it switches branches, and names commits made after the release that stay on the old branch.
 - **No login is not "no release"**: `release` stops when GitHub does not answer, instead of taking it as "there is no such release".
 - **Pins by commit**: `read.commit` (and `read.commit_file`) says where a pin records the commit it pinned. A re-cut `-pre` moves its tag: `release pins` flags such a pin `MOVED`, and `release pin` re-pins the same tag at its new commit. The train refuses to pin a `-pre` without it; `release pin` warns.
+- **A release candidate wants simplified code**: `release --rc` refuses unless the local tag `simplified` is current: on HEAD, or with only ReleaseIt's own commits after it. `--mark-simplified` moves the tag there instead. `release --next` moves it to the start of the new version. `release train --rc` and `--release` check every member they build before they start, and take the same option.
 
 ## [0.5.0] - 2026-12-16
 

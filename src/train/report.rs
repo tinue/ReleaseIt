@@ -442,7 +442,7 @@ mod tests {
 
     fn train(facts: &[Facts]) -> (bool, String) {
         let order: Vec<usize> = (0..facts.len()).collect();
-        let plan = plan(facts, Mode::Pre, &Selection { order: &order, picked: &order, pin_only: &[] });
+        let plan = plan(facts, Mode::Pre, &Selection { order: &order, picked: &order, pin_only: &[], mark_simplified: false });
         report(facts).train(&order, &plan)
     }
 

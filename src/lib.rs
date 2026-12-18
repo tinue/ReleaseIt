@@ -12,6 +12,7 @@ pub mod modes;
 pub mod pins;
 pub mod project_list;
 pub mod sh;
+pub mod simplified;
 pub mod state;
 pub mod train;
 pub mod ui;

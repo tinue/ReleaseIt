@@ -6,6 +6,7 @@ use crate::changelog;
 use crate::config::{Branching, Config, PinCfg};
 use crate::git::{self, Checkout, Strictness};
 use crate::pins;
+use crate::simplified;
 use crate::state::{Phase, Pre, Project};
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -58,6 +59,8 @@ pub struct Version {
     /// Its build step is of a kind that is gone.
     pub unbuildable: Option<String>,
     pub dev: bool,
+    /// Why its repository's tag `simplified` is not current.
+    pub unsimplified: Option<String>,
     /// Its own files that are changed and not committed.
     pub dirty: Vec<String>,
     /// Its own files that commits on origin change and the checkout lacks.
@@ -194,6 +197,7 @@ fn version(p: &Project, git: &Checkout) -> Result<Version> {
         newer_branch: newer_branch(p, &version)?,
         unbuildable: p.cfg.unbuildable(),
         dev: p.cfg.branching == Branching::Dev,
+        unsimplified: simplified::problem(p.root)?,
         version,
         tag,
         phase,

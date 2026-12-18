@@ -30,6 +30,11 @@ build:
     assets: ["dist/*.bin"]
 "#;
 
+/// The code is simplified up to here.
+fn simplified(work: &Path) {
+    git(work, &["tag", "-f", "simplified"]);
+}
+
 fn setup() -> Env {
     setup_with(DEFAULT_YAML)
 }
@@ -66,6 +71,7 @@ fn setup_with(yaml: &str) -> Env {
     git(&work, &["add", "."]);
     git(&work, &["commit", "-q", "-m", "dev"]);
     git(&work, &["push", "-q", "-u", "origin", "dev-0.1.0"]);
+    simplified(&work);
 
     Env { _tmp: tmp, work, remote, gh }
 }
@@ -122,6 +128,7 @@ fn full_cycle() {
     ok(&env, &["--yes"]);
     assert!(gh_log(&env).contains("release edit v0.1.0-pre --title"));
     assert!(gh_log(&env).contains("release upload v0.1.0-pre"));
+    simplified(&env.work);
 
     // --release refuses while the entry is open.
     fails(&env, &["--yes", "--release"]);
@@ -587,6 +594,7 @@ build:
     fs::write(env.work.join(".gitignore"), "dist/\npost.log\n").unwrap();
     git(&env.work, &["add", ".gitignore"]);
     git(&env.work, &["commit", "-q", "-m", "ignore"]);
+    simplified(&env.work);
     git(&env.work, &["push", "-q"]);
     let runs = || fs::read_to_string(env.work.join("post.log")).unwrap_or_default().lines().count();
 
@@ -727,6 +735,8 @@ build:
     git(&work, &["commit", "-q", "-m", "init"]);
     git(&work, &["push", "-q", "-u", "origin", "main"]);
 
+    simplified(&work);
+
     let run = |args: &[&str]| {
         let mut all = vec!["-C", "products/p"];
         all.extend_from_slice(args);
@@ -759,8 +769,11 @@ build:
     assert!(gh.log().contains("--latest=false"));
     assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
 
-    // --next bumps on main; no branch is cut.
+    // --next bumps on main; no branch is cut. The work on q is not simplified
+    // yet: the tag stays.
+    let tag = git(&work, &["rev-parse", "simplified"]);
     ok(&["--yes", "--next"]);
+    assert_eq!(git(&work, &["rev-parse", "simplified"]), tag);
     assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
     assert!(fs::read_to_string(p.join("Cargo.toml")).unwrap().contains("version = \"0.1.1\""));
     assert_eq!(git(&remote, &["log", "-1", "--format=%s", "main"]), "Bump P version to 0.1.1");
@@ -776,4 +789,73 @@ build:
     git(&work, &["commit", "-q", "-am", "fix"]);
     git(&work, &["push", "-q", "-u", "origin", "p/0.1.x"]);
     assert!(run(&["--yes", "--dry-run"]).status.success());
+}
+
+/// `--rc` wants the local tag `simplified` on HEAD, ReleaseIt's own commits
+/// aside; `--mark-simplified` puts it there, as `--next` does.
+#[test]
+fn a_candidate_wants_a_current_simplified_tag() {
+    let env = setup();
+    let at = |rev: &str| git(&env.work, &["rev-parse", rev]);
+    let state = || (git(&env.work, &["for-each-ref"]), git(&env.remote, &["for-each-ref"]), git(&env.work, &["status", "--short"]));
+    let refused = |why: &str| {
+        let before = state();
+        let err = fails(&env, &["--yes", "--rc"]);
+        assert!(err.contains(why) && err.contains("release --rc --mark-simplified"), "{err}");
+        assert_eq!(state(), before);
+    };
+
+    // Behind, missing, on another line of history. Unstaged changes stay.
+    git(&env.work, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    git(&env.work, &["push", "-q"]);
+    fs::write(env.work.join("README.md"), "dirty\n").unwrap();
+    refused("1 commit(s) since the tag 'simplified'");
+    git(&env.work, &["tag", "-d", "simplified"]);
+    refused("there is no local tag 'simplified'");
+    let other = git(&env.work, &["commit-tree", "-m", "squashed", "-p", "main", "HEAD^{tree}"]);
+    git(&env.work, &["tag", "simplified", &other]);
+    refused("is not in this branch's history");
+    git(&env.work, &["checkout", "-q", "README.md"]);
+
+    // A plain pre-release does not ask; the option goes with --rc only.
+    ok(&env, &["--yes"]);
+    assert_eq!(at("simplified"), other);
+    fails(&env, &["--yes", "--mark-simplified"]);
+
+    // The option moves the tag, past the date's commit; a dry run does not.
+    let out = ok(&env, &["--dry-run", "--rc", "--mark-simplified"]);
+    assert!(out.contains("[dry-run] git tag -f simplified HEAD"), "{out}");
+    assert_eq!(at("simplified"), other);
+    ok(&env, &["--yes", "--rc", "--mark-simplified"]);
+    assert_eq!(at("simplified"), at("HEAD"));
+    assert_eq!(git(&env.remote, &["tag"]), "v0.1.0-pre");
+
+    // Reopened and dated again: no work to simplify.
+    let tag = at("simplified");
+    ok(&env, &["--yes", "--reopen"]);
+    ok(&env, &["--yes", "--rc"]);
+    assert_eq!(at("simplified"), tag);
+
+    // --next: the start of the new version, on its branch.
+    ok(&env, &["--yes", "--release"]);
+    ok(&env, &["--yes", "--next"]);
+    assert_eq!(git(&env.work, &["rev-parse", "--abbrev-ref", "HEAD"]), "dev-0.1.1");
+    assert_eq!(at("simplified"), at("HEAD"));
+    assert_eq!(git(&env.remote, &["tag"]), "v0.1.0");
+}
+
+/// A candidate CI did not finish is gone on with under the same rule.
+#[test]
+fn going_on_with_a_candidate_wants_the_simplified_tag() {
+    let env = setup_with(DISPATCH_YAML);
+    fs::write(env.gh.state.join("fail-v0.1.0-pre"), "").unwrap();
+    fails(&env, &["--yes", "--rc"]);
+    fs::remove_file(env.gh.state.join("fail-v0.1.0-pre")).unwrap();
+    git(&env.work, &["tag", "-d", "simplified"]);
+    assert!(fails(&env, &["--yes", "--rc"]).contains("there is no local tag"));
+    let out = ok(&env, &["--yes", "--rc", "--mark-simplified"]);
+    assert!(out.contains("was begun but not finished"), "{out}");
+    assert_eq!(git(&env.work, &["rev-parse", "simplified"]), git(&env.work, &["rev-parse", "HEAD"]));
+    git(&env.work, &["tag", "-d", "simplified"]);
+    assert!(ok(&env, &["--yes", "--rc"]).contains("nothing to do"));
 }
