@@ -804,9 +804,9 @@ fn a_candidate_wants_a_current_simplified_tag() {
     git(&env.work, &["commit", "-q", "--allow-empty", "-m", "work"]);
     git(&env.work, &["push", "-q"]);
     fs::write(env.work.join("README.md"), "dirty\n").unwrap();
-    refused("1 commit(s) since the tag 'simplified'");
+    refused("the local tag 'simplified' is 1 commit(s) behind");
     git(&env.work, &["tag", "-d", "simplified"]);
-    refused("there is no local tag 'simplified'");
+    refused("the local tag 'simplified' is missing");
     let other = git(&env.work, &["commit-tree", "-m", "squashed", "-p", "main", "HEAD^{tree}"]);
     git(&env.work, &["tag", "simplified", &other]);
     refused("is not in this branch's history");
@@ -847,7 +847,7 @@ fn going_on_with_a_candidate_wants_the_simplified_tag() {
     fails(&env, &["--yes", "--rc"]);
     fs::remove_file(env.gh.state.join("fail-v0.1.0-pre")).unwrap();
     git(&env.work, &["tag", "-d", "simplified"]);
-    assert!(fails(&env, &["--yes", "--rc"]).contains("there is no local tag"));
+    assert!(fails(&env, &["--yes", "--rc"]).contains("the local tag 'simplified' is missing"));
     let out = ok(&env, &["--yes", "--rc", "--mark-simplified"]);
     assert!(out.contains("was begun but not finished"), "{out}");
     assert_eq!(git(&env.work, &["rev-parse", "simplified"]), git(&env.work, &["rev-parse", "HEAD"]));

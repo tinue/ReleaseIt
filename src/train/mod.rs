@@ -19,6 +19,9 @@
 //! A member with `release: false` is never changed: after a release the train
 //! prints the update commands its pins need, for its own publishing procedure.
 //!
+//! The members in the file's `pin_only` are only re-pinned, but for the one the
+//! train is started in: products at the train's end, released one at a time.
+//!
 //! The options are the single product's: `release train` makes pre-releases,
 //! `--rc` release candidates, both pinned to the upstreams' `-pre` tags;
 //! `--release` re-pins the candidates to the upstreams' releases, builds them

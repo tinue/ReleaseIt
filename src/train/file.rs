@@ -19,6 +19,10 @@ struct TrainFile {
     /// (`--only`, `--skip`, `--pin-only`).
     #[serde(default)]
     groups: BTreeMap<String, Vec<String>>,
+    /// Members (or groups) that are only re-pinned, unless the train is
+    /// started in their directory.
+    #[serde(default)]
+    pin_only: Vec<String>,
     members: Vec<MemberCfg>,
 }
 
@@ -102,17 +106,13 @@ pub fn find(dir: &Path) -> Result<PathBuf> {
 /// `find`, or None when nothing says there is a train. A `train:` that leads
 /// nowhere is an error all the same.
 pub(super) fn find_if_any(dir: &Path) -> Result<Option<PathBuf>> {
-    let here = std::fs::canonicalize(dir).with_context(|| format!("no directory {}", dir.display()))?;
-    let top = sh::try_capture("git", &["-C", sh::path_str(&here)?, "rev-parse", "--show-toplevel"])
-        .and_then(|t| std::fs::canonicalize(t).ok())
-        .unwrap_or_else(|| here.clone());
-    let up: Vec<&Path> = here.ancestors().take_while(|d| d.starts_with(&top)).collect();
+    let up = up_to_top(dir)?;
     if let Some(d) = up.iter().find(|d| d.join(FILE_NAME).is_file()) {
-        return Ok(Some(if *d == here { dir.join(FILE_NAME) } else { d.join(FILE_NAME) }));
+        return Ok(Some(if *d == up[0] { dir.join(FILE_NAME) } else { d.join(FILE_NAME) }));
     }
-    let project = up.iter().find(|d| d.join(crate::config::FILE_NAME).is_file());
+    let project = project_in(&up);
     let named = match project {
-        Some(p) => Config::load(p)?.train.map(|t| (*p, t)),
+        Some(p) => Config::load(p)?.train.map(|t| (p, t)),
         None => None,
     };
     let Some((project, train)) = named else {
@@ -121,11 +121,25 @@ pub(super) fn find_if_any(dir: &Path) -> Result<Option<PathBuf>> {
     let file = std::fs::canonicalize(project.join(&train))
         .with_context(|| format!("{}: train: {} does not exist", project.join(crate::config::FILE_NAME).display(), train.display()))?;
     let base = file.parent().unwrap_or(Path::new("/"));
-    let listed = read(&file)?.members.iter().any(|m| std::fs::canonicalize(base.join(&m.path)).is_ok_and(|p| p == project));
+    let listed = read(&file)?.members.iter().any(|m| std::fs::canonicalize(base.join(&m.path)).is_ok_and(|p| p == *project));
     if !listed {
         bail!("{}: `train:` leads to {}, which does not list this project", project.join(crate::config::FILE_NAME).display(), file.display());
     }
     Ok(Some(file))
+}
+
+/// `dir` and the directories above it, up to its repository's top.
+fn up_to_top(dir: &Path) -> Result<Vec<PathBuf>> {
+    let here = std::fs::canonicalize(dir).with_context(|| format!("no directory {}", dir.display()))?;
+    let top = sh::try_capture("git", &["-C", sh::path_str(&here)?, "rev-parse", "--show-toplevel"])
+        .and_then(|t| std::fs::canonicalize(t).ok())
+        .unwrap_or_else(|| here.clone());
+    Ok(here.ancestors().take_while(|d| d.starts_with(&top)).map(Path::to_path_buf).collect())
+}
+
+/// The nearest of the directories `up` with a release.yaml.
+fn project_in(up: &[PathBuf]) -> Option<&PathBuf> {
+    up.iter().find(|d| d.join(crate::config::FILE_NAME).is_file())
 }
 
 fn read(file: &Path) -> Result<TrainFile> {
@@ -158,17 +172,58 @@ pub struct Train {
     /// All of them, upstreams first.
     pub(super) order: Vec<usize>,
     pub(super) picked: Vec<usize>,
+    /// `--pin-only`, and `elsewhere`.
     pub(super) pin_only: Vec<usize>,
+    /// The picked of the file's `pin_only` members the train was not started in.
+    elsewhere: Vec<usize>,
+    /// The file has `pin_only` members: where the train is started matters.
+    pub(super) has_ends: bool,
 }
 
 impl Train {
-    pub fn load(file: &Path, sel: &Select) -> Result<Train> {
-        let (members, groups) = load_all(file)?;
+    /// `here`: the directory the train is started in.
+    pub fn load(file: &Path, sel: &Select, here: &Path) -> Result<Train> {
+        let (members, groups, ends) = load_all(file)?;
         let order = order(&members)?;
         let picked = select(&members, &groups, file, &order, sel)?;
         let names = expand(&sel.pin_only, &members, &groups, file)?;
-        let pin_only = (0..members.len()).filter(|&i| names.contains(&members[i].name)).collect();
-        Ok(Train { file: file.to_path_buf(), order, picked, pin_only, members })
+        let ends = expand(&ends, &members, &groups, file)?;
+        let started_in = started_in(&members, here)?;
+        let elsewhere: Vec<usize> =
+            picked.iter().copied().filter(|&i| ends.contains(&members[i].name) && started_in != Some(i)).collect();
+        let pin_only =
+            (0..members.len()).filter(|i| elsewhere.contains(i) || names.contains(&members[*i].name)).collect();
+        Ok(Train { file: file.to_path_buf(), order, picked, pin_only, elsewhere, has_ends: !ends.is_empty(), members })
+    }
+
+    /// Refuse when `here` is in a project that is not in the train: started
+    /// there, the train would release others and not that one.
+    pub fn require_listed(&self, here: &Path) -> Result<()> {
+        let up = up_to_top(here)?;
+        if let Some(p) = project_in(&up)
+            && !self.members.iter().any(|m| m.root == *p)
+        {
+            bail!(
+                "{} is not in the train {}: use `release` without `train` for it, or start the train elsewhere",
+                Config::load(p)?.name,
+                self.file.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// The picked members that are not only pinned: `--next` and `--local`
+    /// have nothing to do for those.
+    pub(super) fn worked_on(&self) -> Vec<usize> {
+        self.picked.iter().copied().filter(|i| !self.pin_only.contains(i)).collect()
+    }
+
+    /// Names the picked members that are left to a train started in them.
+    pub(super) fn print_elsewhere(&self, what: &str) {
+        let names: Vec<&str> = self.elsewhere.iter().map(|&i| self.members[i].name.as_str()).collect();
+        if !names.is_empty() {
+            println!("{what} only by a train started in its directory (or with -C): {}", names.join(", "));
+        }
     }
 
     pub(super) fn selection(&self) -> Selection<'_> {
@@ -196,8 +251,17 @@ impl Train {
 
 type Groups = BTreeMap<String, Vec<String>>;
 
-/// The members and the groups (each checked to name members only).
-fn load_all(file: &Path) -> Result<(Vec<Member>, Groups)> {
+/// The member whose directory is `here` or above it.
+fn started_in(members: &[Member], here: &Path) -> Result<Option<usize>> {
+    let here = std::fs::canonicalize(here)?;
+    Ok((0..members.len())
+        .filter(|&i| here.starts_with(&members[i].root))
+        .max_by_key(|&i| members[i].root.components().count()))
+}
+
+/// The members, the groups (each checked to name members only) and the names
+/// in `pin_only`.
+fn load_all(file: &Path) -> Result<(Vec<Member>, Groups, Vec<String>)> {
     let train = read(file)?;
     let base = file
         .parent()
@@ -243,7 +307,7 @@ fn load_all(file: &Path) -> Result<(Vec<Member>, Groups)> {
             }
         }
     }
-    Ok((members, train.groups))
+    Ok((members, train.groups, train.pin_only))
 }
 
 /// Member and group names as member names; an unknown name is an error.

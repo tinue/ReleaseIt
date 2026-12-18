@@ -341,11 +341,12 @@ branches and tags) and take no mode option.
 
 ```
 sde 1.1.0  (/…/Sharp-Data-Exchange)
-  git       clean, pushed
-  release   not in sync: 3 files changed since v1.1.0-pre (on GitHub: pre-release v1.1.0-pre)
-  upstream  cuasm v1.1.0-pre: needs a pre-release first (4 files changed since v1.1.0-pre)
-            waits for cuasm: pre-release it first
-  next      ok: 1.1.0 is in progress on 'dev-1.1.0'
+  git        clean, pushed
+  release    not in sync: 3 files changed since v1.1.0-pre (on GitHub: pre-release v1.1.0-pre)
+  upstream   cuasm v1.1.0-pre: needs a pre-release first (4 files changed since v1.1.0-pre)
+             waits for cuasm: pre-release it first
+  simplified 5 commit(s) behind
+  next       ok: 1.1.0 is in progress on 'dev-1.1.0'
 ```
 
 - **git**: the repository: uncommitted, unpushed or missing commits, a branch
@@ -359,6 +360,10 @@ sde 1.1.0  (/…/Sharp-Data-Exchange)
   project can be released on its own now. The upstreams' checkouts are found
   through the train file; without one, their GitHub releases decide. An
   upstream can be released by itself or with the train.
+- **simplified**: `ok` when the local tag `simplified` is current, else how many
+  commits it is behind (ReleaseIt's own do not count), or that it is missing or
+  not in the branch's history. Only a release candidate needs it, so it does not
+  change the exit code.
 - **next**: whether version and branch are right: released and unchanged since,
   or a version under way on its branch. `NOT OK` when a released version was
   changed (`release --next` was forgotten), origin has a later dev branch, or
@@ -415,18 +420,20 @@ from a `release-train.yaml`:
 
 ```yaml
 groups:                             # names for sets of members, for --only, --skip, --pin-only
-  emulators: [calc-u-1600]
+  emulators: [calc-u-1600, calc-u-1403]
+pin_only: [emulators]               # only re-pinned, unless the train is started in one of them
 members:
   - { name: cuasm, path: ../Calc-U-Asm }
   - { name: sde, path: ../../sharp/common/Sharp-Data-Exchange }
   - { name: calc-u-1600, path: products/calc-u-1600 }   # a product directory
+  - { name: calc-u-1403, path: products/calc-u-1403 }
   - name: site                      # no release of its own
     path: ../Calc-U-Site
     release: false
     pins: [ … ]                     # as in release.yaml
 ```
 
-It can be started from any member. The file is the one of `-f FILE`; else a
+It can be started from any member, or with `-C DIR`. The file is the one of `-f FILE`; else a
 `release-train.yaml` in the directory or above it, up to the repository's top;
 else the one the project's `release.yaml` names, relative to itself:
 
@@ -456,6 +463,24 @@ what was built.
 `--from M` starts at a member, `--only M…` and `--skip M…` choose some,
 `--pin-only M…` re-pins members (commit, push) and releases none of them. All
 take member names, all but `--from` also group names.
+
+**Products at the end.** Several products may end the train, each with its own
+version, and mostly only one of them is to be released. With them in `pin_only:`
+(members or groups) it matters where the train is started:
+
+| started in | the members before | that product | the others in `pin_only` |
+|---|---|---|---|
+| one of them, or below its directory | as the option says | as the option says | only re-pinned |
+| anywhere else | as the option says | | only re-pinned |
+
+`--next` starts no version of those that are only re-pinned, and `--local` does
+not build them: `release -C products/calc-u-1600 train --local` builds that one
+and the members before. `--only` does not change this. `--skip` leaves a product
+out altogether, also its re-pin. `release train status` judges the train as
+started where it is called.
+
+Started in a project with a `release.yaml` that the train file does not list,
+the train refuses (except `status`, or with `-f`).
 
 **The plan.** Before it changes anything the train reads all members and decides
 what each does. `--dry-run` prints that plan. Members that are released or

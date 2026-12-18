@@ -14,9 +14,11 @@ use std::path::Path;
 /// first, whatever their state: trying a change needs no new version yet.
 pub fn local(train: &Train, ui: &Ui, level: Strictness) -> Result<()> {
     train.print_file();
-    require(train, level)?;
+    let work = train.worked_on();
+    require(train, &work, level)?;
+    train.print_elsewhere("Built");
     let mut built = Vec::new();
-    for &i in &train.picked {
+    for i in work {
         let steps = steps(train, i)?;
         if steps.is_empty() {
             println!("— {}: nothing to build locally", train.members[i].name);
@@ -57,14 +59,13 @@ pub fn local_one(root: &Path, cfg: &Config, ui: &Ui, level: Strictness) -> Resul
         require_one(root, &cfg.name, level)?;
         return build(root, &cfg.local_build, ui);
     }
-    let mut train = Train::load(&find(root)?, &Select::default())?;
+    let train = Train::load(&find(root)?, &Select::default(), root)?;
     train.print_file();
     let here = std::fs::canonicalize(root)?;
     let Some(me) = train.members.iter().position(|m| m.root == here) else {
         bail!("{} does not list {}", train.file.display(), cfg.name);
     };
-    train.picked = vec![me];
-    require(&train, level)?;
+    require(&train, &[me], level)?;
     for p in &cfg.pins {
         match upstream_of(&train.members, p) {
             Some(u) => {
@@ -117,20 +118,20 @@ fn wanted(level: Strictness) -> &'static str {
     if level == Strictness::Pushed { "clean and pushed" } else { "clean" }
 }
 
-fn require(train: &Train, level: Strictness) -> Result<()> {
+fn require(train: &Train, work: &[usize], level: Strictness) -> Result<()> {
     if level > Strictness::None {
-        check_members(train, level)?;
+        check_members(train, work, level)?;
         println!("The checkouts are {}.", wanted(level));
     }
     Ok(())
 }
 
-/// Every problem that keeps the picked members from `level`, as one error
+/// Every problem that keeps the members `work` from `level`, as one error
 /// listing them all. Products in one repository are checked once.
-fn check_members(train: &Train, level: Strictness) -> Result<()> {
+fn check_members(train: &Train, work: &[usize], level: Strictness) -> Result<()> {
     let mut seen: Vec<&str> = Vec::new();
     let mut problems = Vec::new();
-    for &i in &train.picked {
+    for &i in work {
         let m = &train.members[i];
         if seen.contains(&m.top.as_str()) {
             continue;
