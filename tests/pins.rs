@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{FAKE_GH, FakeGh, git};
+use common::{FAKE_GH, FakeGh, git, simplified};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -155,11 +155,6 @@ impl World {
         assert!(!out.status.success(), "release {args:?} succeeded");
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
-}
-
-/// The code is simplified up to here.
-fn simplified(work: &Path) {
-    git(work, &["tag", "-f", "simplified"]);
 }
 
 /// A release.yaml with one pin `up` on `remote`, written into deps.txt.

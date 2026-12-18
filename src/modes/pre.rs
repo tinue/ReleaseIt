@@ -48,22 +48,16 @@ pub fn run(ctx: &Ctx, candidate: Option<Candidate>) -> Result<()> {
     crate::pins::guard(&ctx.root, &ctx.cfg.pins, candidate.is_some_and(|c| !c.pre_pins))?;
     // --rc on an open entry makes a new commit: whatever was built is not it.
     let open = changelog::is_open(&ctx.changelog_text()?, &ctx.version, &ctx.cfg.changelog.wip_marker);
-    let mut unfinished = None;
-    if !(rc && open) {
-        match project.pre(&tags)? {
-            Pre::Finished(commit) => {
-                println!(
-                    "{} {} is pre-released as it is ({} at {}); nothing to do. To build it again, commit something first.",
-                    ctx.cfg.name,
-                    ctx.version,
-                    ctx.pre_tag,
-                    git::short(&commit)
-                );
-                return Ok(());
-            }
-            Pre::Unfinished(commit) if can_resume(ctx, &commit)? => unfinished = Some(commit),
-            _ => {}
-        }
+    let pre = if rc && open { Pre::None } else { project.pre(&tags)? };
+    if let Pre::Finished(commit) = &pre {
+        println!(
+            "{} {} is pre-released as it is ({} at {}); nothing to do. To build it again, commit something first.",
+            ctx.cfg.name,
+            ctx.version,
+            ctx.pre_tag,
+            git::short(commit)
+        );
+        return Ok(());
     }
     if rc
         && !mark
@@ -71,8 +65,10 @@ pub fn run(ctx: &Ctx, candidate: Option<Candidate>) -> Result<()> {
     {
         bail!("no release candidate: {why}.\n  {}", simplified::remedy("release --rc"));
     }
-    if let Some(commit) = unfinished {
-        return resume(ctx, &commit, mark);
+    if let Pre::Unfinished(commit) = &pre
+        && can_resume(ctx, commit)?
+    {
+        return resume(ctx, commit, mark);
     }
     let _stash = StashGuard::acquire(ctx)?;
     git::require_clean_index()?;

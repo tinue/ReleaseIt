@@ -121,3 +121,9 @@ impl FakeGh {
         fs::read_to_string(self.state.join("log")).unwrap_or_default()
     }
 }
+
+#[allow(dead_code)] // renew_certs has no repository
+/// The code is simplified up to here.
+pub fn simplified(work: &Path) {
+    git(work, &["tag", "-f", "simplified"]);
+}

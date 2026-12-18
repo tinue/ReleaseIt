@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{FAKE_GH, FakeGh, git};
+use common::{FAKE_GH, FakeGh, git, simplified};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -29,11 +29,6 @@ build:
     run: ["mkdir -p dist && echo bin > dist/demo.bin"]
     assets: ["dist/*.bin"]
 "#;
-
-/// The code is simplified up to here.
-fn simplified(work: &Path) {
-    git(work, &["tag", "-f", "simplified"]);
-}
 
 fn setup() -> Env {
     setup_with(DEFAULT_YAML)

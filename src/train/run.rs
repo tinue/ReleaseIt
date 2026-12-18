@@ -2,7 +2,7 @@
 
 use super::facts::{self, Facts};
 use super::file::{Member, Train};
-use super::plan::{self, Action, Mode, Plan, Selection, Step};
+use super::plan::{self, Action, Mode, Plan, Step};
 use crate::state::{Phase, Pre};
 use crate::ui::Ui;
 use crate::{gh, sh};
@@ -48,8 +48,12 @@ fn release(m: &Member, args: &[&str], ui: &Ui) -> Result<()> {
 pub fn run(train: &Train, ui: &Ui, mode: Mode, mark: bool) -> Result<()> {
     gh::require_login()?;
     train.print_file();
-    let facts = facts::collect(&train.members)?;
-    let plan = plan::plan(&facts, mode, &Selection { mark_simplified: mark, ..train.selection() });
+    let mut facts = facts::collect(&train.members)?;
+    if mark {
+        // The tags are moved, so they need not be current.
+        facts.iter_mut().filter_map(|f| f.version.as_mut()).for_each(|v| v.unsimplified = None);
+    }
+    let plan = plan::plan(&facts, mode, &train.selection());
     print_plan(&facts, &plan, mode);
     if !plan.problems.is_empty() {
         let list: Vec<String> = plan.problem_lines(&facts).iter().map(|p| format!("  {p}")).collect();
@@ -80,20 +84,23 @@ pub fn run(train: &Train, ui: &Ui, mode: Mode, mark: bool) -> Result<()> {
 }
 
 fn carry_out(m: &Member, s: &Step, ui: &Ui, mark: bool) -> Result<()> {
-    let candidate = |more: &[&str]| {
-        let mark: &[&str] = if mark { &["--mark-simplified"] } else { &[] };
-        release(m, &[&["--rc"], more, mark].concat(), ui)
-    };
+    let mut rc = vec!["--rc"];
+    if mark {
+        rc.push("--mark-simplified");
+    }
     for (k, tag) in &s.pins {
         release(m, &["pin", &m.pins[*k].name, tag], ui)?;
     }
     match s.action {
         Action::PreRelease => release(m, &[], ui),
         // Its pins name the upstreams' candidates, which only the train may do.
-        Action::Candidate => candidate(&["--pre-pins"]),
+        Action::Candidate => {
+            rc.push("--pre-pins");
+            release(m, &rc, ui)
+        }
         Action::Release => {
             // Builds only if the pins, its own or a shared library's, changed it.
-            candidate(&[])?;
+            release(m, &rc, ui)?;
             release(m, &["--release"], ui)
         }
         Action::FinishRelease => release(m, &["--release"], ui),

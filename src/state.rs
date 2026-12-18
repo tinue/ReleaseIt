@@ -264,7 +264,7 @@ fn of_another(file: &str, own: &str, products: &[String]) -> bool {
     products.iter().filter(|d| file.starts_with(d.as_str())).max_by_key(|d| d.len()).is_some_and(|d| !d.is_empty() && d != own)
 }
 
-/// The subjects of the commits ReleaseIt makes, which `is_bookkeeping` knows.
+/// The subjects of the commits ReleaseIt makes, which `is_own_commit` knows.
 /// `product`: named where several share the branch.
 pub fn bump_subject(product: Option<&str>, next: &str) -> String {
     format!("Bump {}version to {next}", product.map(|p| format!("{p} ")).unwrap_or_default())
