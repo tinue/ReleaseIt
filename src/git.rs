@@ -186,8 +186,8 @@ pub fn branch_exists_remote(name: &str) -> bool {
     sh::succeeds("git", &["ls-remote", "--exit-code", "--heads", "origin", name])
 }
 
-/// How much `release train local` asks of the members' checkouts, and
-/// `release train run` (always `Pushed`) before it starts.
+/// How much `--local` asks of the checkouts (`--check`, `--strict`); a train
+/// on GitHub always wants `Pushed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Strictness {
     /// Build the checkouts as they are.

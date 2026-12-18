@@ -57,6 +57,9 @@ pub struct Plan {
     /// Members that do nothing, and why.
     pub skipped: Vec<(usize, String)>,
     pub warnings: Vec<String>,
+    /// Members among the problems: something is new for them, and they have no
+    /// version to take it.
+    pub no_version: Vec<usize>,
     /// With one of these the train does not start.
     pub problems: Vec<String>,
 }
@@ -278,6 +281,7 @@ fn no_version(facts: &[Facts], i: usize, v: &Version, news: &[(usize, &Offer)], 
         s.push_str(&notes.iter().map(|n| format!("  - **{n}**")).collect::<Vec<_>>().join("\n"));
         s.push_str(&format!("\n     or leave it out: --skip {name}"));
         plan.problems.push(s);
+        plan.no_version.push(i);
         return Offer::NextVersion;
     }
     if released && !v.late.is_empty() {

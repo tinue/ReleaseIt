@@ -764,6 +764,43 @@ fn local_builds_upstreams_first_with_their_paths() {
     assert_eq!(fs::read_to_string(w.path("log")).unwrap(), format!("pin {}\nbuilt-down\n", up_root.display()));
 }
 
+/// `release --local`: one project, against its upstreams' checkouts, found
+/// through the train file; the upstreams are not built.
+#[test]
+fn one_project_is_built_locally() {
+    let w = World::new();
+    let (up, down) = two_local_projects(&w);
+    assert!(w.fails(&down, &["--local"]).contains("Give it with -f FILE"));
+    let yaml = fs::read_to_string(down.join("release.yaml")).unwrap();
+    fs::write(down.join("release.yaml"), format!("{yaml}train: ../release-train.yaml\n")).unwrap();
+    let up_root = fs::canonicalize(&up).unwrap();
+    let dry = w.ok(&down, &["--dry-run", "--local"]);
+    assert!(dry.contains("[dry-run] in") && !w.path("log").exists(), "{dry}");
+    let out = w.ok(&down, &["--local"]);
+    assert_eq!(fs::read_to_string(w.path("log")).unwrap(), format!("pin {}\nbuilt-down\n", up_root.display()));
+    assert!(out.contains(&git(&up, &["rev-parse", "--short=7", "HEAD"])) && out.contains("clean"), "{out}");
+    assert!(w.fails(&down, &["--local", "--check"]).contains("uncommitted changes: release.yaml"));
+    // Without a pin to take from a checkout no train file is needed.
+    w.ok(&up, &["--local", "--strict"]);
+    fs::write(up.join("release.yaml"), "name: Up\nversion: { preset: cargo }\n").unwrap();
+    assert!(w.fails(&up, &["--local"]).contains("no `local_build`"));
+    assert!(w.fails(&up, &["--check"]).contains("go with --local"));
+}
+
+/// A local train builds whatever the members' state, and says for whom a
+/// pre-release train would stop.
+#[test]
+fn a_local_train_needs_no_versions() {
+    let w = World::new();
+    let (up, _down) = two_local_projects(&w);
+    git(&up, &["tag", "up-v0.0.10", "main"]);
+    git(&up, &["push", "-q", "origin", "up-v0.0.10"]);
+    let cl = w.path("down").join("CHANGELOG.md");
+    fs::write(&cl, "# Changelog\n\n## [0.1.0] - WIP\n").unwrap();
+    let out = w.ok(&w.path(""), &["train", "--local"]);
+    assert!(out.contains("A pre-release train would stop: down has no version to take what is new"), "{out}");
+}
+
 #[test]
 fn local_check_and_strict_and_the_trains_pre_flight() {
     let w = World::new();

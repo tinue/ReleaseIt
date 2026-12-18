@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 ///   release --release    promote the pre-release to "vX.Y.Z" in place (squash-merge to main)
 ///   release --next       start the next cycle: cut dev-X.Y.Z from main, bump version
 ///   release --attach RUN finish the pre-release with CI run RUN, started earlier
+///   release --local      build and install here, against the checkouts of what it pins
 ///   release pins         the releases this project pins, against their upstreams
 ///   release pin NAME     re-pin NAME to its upstream's newest release (or TAG)
 ///   release train        several projects in the order of their pins (release-train.yaml):
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 ///   release train status how each of them stands
 #[derive(Parser)]
 #[command(name = "release", disable_version_flag = true, verbatim_doc_comment)]
-#[command(group(ArgGroup::new("mode").args(["rc", "reopen", "release", "next", "build_only", "attach"])))]
+#[command(group(ArgGroup::new("mode").args(["rc", "reopen", "release", "next", "build_only", "attach", "local"])))]
 struct Cli {
     /// Run as if started in this directory.
     #[arg(short = 'C', global = true, value_name = "DIR")]
@@ -47,6 +48,9 @@ struct Cli {
     /// Run checks and local build steps only; no git, no GitHub, no notarization.
     #[arg(long)]
     build_only: bool,
+    /// Build here against the checkouts of what the project pins (`local_build`): no git, no GitHub.
+    #[arg(long)]
+    local: bool,
     /// Finish the pre-release with this CI run (number or URL), already
     /// started for the -pre tag: wait for it, collect, publish.
     #[arg(long, value_name = "RUN", value_parser = releaseit::gh::parse_run_id)]
@@ -201,7 +205,7 @@ fn run_train(
 
 fn real_main() -> Result<()> {
     let cli = Cli::parse();
-    let mode_flags = cli.rc || cli.reopen || cli.release || cli.next || cli.build_only || cli.attach.is_some();
+    let mode_flags = cli.rc || cli.reopen || cli.release || cli.next || cli.build_only || cli.local || cli.attach.is_some();
     // The train is several projects: no release.yaml of its own.
     if let Some(Cmd::Train { action, mode, select, file }) = &cli.cmd {
         anyhow::ensure!(!mode_flags, "put the train's options after the subcommand: release train --rc");
@@ -211,6 +215,8 @@ fn real_main() -> Result<()> {
         let ui = ui::Ui { dry_run: cli.dry_run, yes: cli.yes };
         return run_train(&ui, action.as_ref(), mode, cli.check_level(), select, file.as_deref());
     }
+    let level = cli.check_level();
+    anyhow::ensure!(level == Strictness::None || cli.local, "--check and --strict go with --local");
     let root = sh::enter_repo_root(cli.dir.as_deref())?;
     let cfg = config::Config::load(&root)?;
     let version = version::VersionFile::new(&cfg.version)?.read(&root)?;
@@ -236,7 +242,9 @@ fn real_main() -> Result<()> {
         Some(Cmd::Train { .. }) => unreachable!("handled above"),
         None => {}
     }
-    if cli.next {
+    if cli.local {
+        train::local_one(&ctx.root, &ctx.cfg, &ctx.ui, level)
+    } else if cli.next {
         modes::next::run(&ctx, cli.version.as_deref())
     } else if cli.reopen {
         modes::reopen::run(&ctx)
