@@ -47,7 +47,10 @@ pub struct Config {
     /// Releases of other projects this one is built against; see `pins.rs`.
     #[serde(default)]
     pub pins: Vec<PinCfg>,
-    /// Shell commands `release train local` runs in the project root after
+    /// The release train this project is a member of: its release-train.yaml,
+    /// relative to this file. Not needed below the train file's directory.
+    pub train: Option<PathBuf>,
+    /// Shell commands `--local` runs in the project root after
     /// its pins' `local` commands: the project built against its upstreams'
     /// checkouts. They write only git-ignored files.
     #[serde(default)]
@@ -79,7 +82,7 @@ pub struct PinCfg {
     /// The files and directories `update` may change; committed as
     /// "Pin <name> to <tag>".
     pub files: Vec<PathBuf>,
-    /// Shell command `release train local` runs from the project root to
+    /// Shell command `--local` runs from the project root to
     /// point the project at the upstream's checkout, `{path}` (its absolute
     /// path), instead of the pinned release. It writes only git-ignored
     /// files: the pin itself is never changed.
@@ -92,6 +95,11 @@ pub struct PinRead {
     pub file: PathBuf,
     /// Capture group 1 is the pinned tag.
     pub regex: String,
+    /// Capture group 1 is the pinned commit (40 or 64 hex digits): with it a
+    /// pin to a `-pre` tag, which moves when it is re-cut, is known to be
+    /// current or not. In `commit_file`, default `file`.
+    pub commit: Option<String>,
+    pub commit_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -340,14 +348,13 @@ pub enum BuildStep {
         #[serde(default)]
         assets: Vec<String>,
     },
-    /// CI workflow triggered by pushing the -pre tag; it publishes the GitHub
-    /// pre-release itself. This tool only waits for it.
+    /// Gone: a workflow GitHub started on the -pre tag's push, publishing by
+    /// itself. It still loads, so that everything but a build works on such a
+    /// project; a build refuses it (`Config::unbuildable`).
     GithubTagPush {
         workflow: String,
-        #[serde(default = "default_reruns")]
-        reruns: u32,
-        #[serde(default = "default_no_rerun_steps")]
-        no_rerun_steps: Vec<String>,
+        reruns: Option<u32>,
+        no_rerun_steps: Option<Vec<String>>,
     },
     /// CI workflow started via workflow_dispatch against the -pre tag; its
     /// artifacts are downloaded, renamed and uploaded by this tool.
@@ -367,38 +374,27 @@ pub enum BuildStep {
     XcodeDmg(XcodeDmg),
 }
 
-/// What the two CI step kinds have in common.
+/// A CI step, `github-dispatch`.
 #[derive(Debug, Clone, Copy)]
 pub struct CiStep<'a> {
     pub workflow: &'a str,
-    /// The event that starts the workflow's runs.
-    pub event: &'static str,
     pub reruns: u32,
     pub no_rerun_steps: &'a [String],
-    /// `github-dispatch`: the artifacts this tool collects. `None` for
-    /// `github-tag-push`, whose workflow publishes the pre-release itself.
-    pub artifacts: Option<&'a [ArtifactMap]>,
+    /// The artifacts this tool collects.
+    pub artifacts: &'a [ArtifactMap],
 }
 
 impl BuildStep {
     /// The step's CI workflow, or `None` for a local step.
     pub fn ci(&self) -> Option<CiStep<'_>> {
         match self {
-            BuildStep::GithubTagPush { workflow, reruns, no_rerun_steps } => Some(CiStep {
-                workflow,
-                event: "push",
-                reruns: *reruns,
-                no_rerun_steps,
-                artifacts: None,
-            }),
             BuildStep::GithubDispatch { workflow, artifacts, reruns, no_rerun_steps } => Some(CiStep {
                 workflow,
-                event: "workflow_dispatch",
                 reruns: *reruns,
                 no_rerun_steps,
-                artifacts: Some(artifacts),
+                artifacts,
             }),
-            BuildStep::Commands { .. } | BuildStep::XcodeDmg(_) => None,
+            BuildStep::Commands { .. } | BuildStep::XcodeDmg(_) | BuildStep::GithubTagPush { .. } => None,
         }
     }
 }
@@ -410,9 +406,9 @@ pub struct ArtifactMap {
     pub artifact: String,
     /// Glob, relative to the downloaded artifact directory; must match exactly one file.
     pub file: String,
-    /// Asset file name.
+    /// Asset file name; default: the file's own.
     #[serde(rename = "as")]
-    pub name: String,
+    pub name: Option<String>,
     /// chmod +x before upload (GitHub doesn't preserve it on download anyway,
     /// see release.notes_suffix).
     #[serde(default)]
@@ -491,6 +487,15 @@ impl PinCfg {
         if re.captures_len() < 2 {
             anyhow::bail!("pins: {}: read.regex needs a capture group for the tag", self.name);
         }
+        if let Some(c) = &self.read.commit {
+            let re = regex::Regex::new(c)
+                .with_context(|| format!("pins: {}: read.commit is not a regular expression", self.name))?;
+            if re.captures_len() < 2 {
+                anyhow::bail!("pins: {}: read.commit needs a capture group for the commit", self.name);
+            }
+        } else if self.read.commit_file.is_some() {
+            anyhow::bail!("pins: {}: read.commit_file without read.commit", self.name);
+        }
         if self.files.is_empty() {
             anyhow::bail!("pins: {}: files lists nothing for the re-pin to commit", self.name);
         }
@@ -536,9 +541,31 @@ impl Config {
         Ok(())
     }
 
+    /// Why the project cannot be built, if a build step is of a kind that is
+    /// gone.
+    pub fn unbuildable(&self) -> Option<String> {
+        self.build.iter().find_map(|s| match s {
+            BuildStep::GithubTagPush { workflow, .. } => Some(format!(
+                "release.yaml: `kind: github-tag-push` is gone, GitHub starts no build by itself any more. \
+                 Make {workflow} a workflow_dispatch workflow without a publish job, and the step \
+                 `kind: github-dispatch` with its `artifacts`"
+            )),
+            _ => None,
+        })
+    }
+
     /// Whether a release may run from `branch` under `branching: trunk`.
     pub fn is_trunk_release_branch(&self, branch: &str) -> bool {
         branch == self.main_branch || self.maintenance_branches.iter().any(|p| glob_match(p, branch))
+    }
+
+    /// Whether releases are made from `branch` under `branching`: a dev branch
+    /// (not main), or under trunk main or a maintenance branch.
+    pub fn releases_from(&self, branch: &str) -> bool {
+        match self.branching {
+            Branching::Dev => branch != self.main_branch,
+            Branching::Trunk => self.is_trunk_release_branch(branch),
+        }
     }
 
     pub fn title(&self, version: &str) -> String {
@@ -590,6 +617,14 @@ build:
         .unwrap();
         assert_eq!(cfg.build.len(), 2);
         assert_eq!(cfg.xcode_dmg().unwrap().notary_profile, "notarytool");
+    }
+
+    #[test]
+    fn a_tag_push_step_loads_but_does_not_build() {
+        let yaml = "name: X\nversion: { preset: cargo }\nbuild:\n  - { kind: github-tag-push, workflow: r.yml, reruns: 1 }\n";
+        let cfg = Config::parse(yaml).unwrap();
+        assert!(cfg.unbuildable().unwrap().contains("github-dispatch") && cfg.build[0].ci().is_none());
+        assert!(Config::parse("name: X\nversion: { preset: cargo }\n").unwrap().unbuildable().is_none());
     }
 
     #[test]

@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.0] - 2026-12-18
+
+- **The release train takes the single product's options**: `release train` makes pre-releases, `--rc` release candidates, `--release` releases them, `--next` starts the next versions, `--local` builds the checkouts. `train run` and `train local` are gone and name their new forms.
+  - `train --rc` pins each candidate to its upstreams' candidates (`-pre`); `train --release` wants a finished candidate of every member, re-pins to the releases, builds again and releases.
+  - The train decides everything before it changes anything, and reports all problems at once. `--dry-run` shows the same plan. After a failure the same command goes on where it stopped.
+  - A released or empty member below something new is reported with the steps to take. The train no longer runs `--next` by itself, nor does it stop halfway for release notes.
+  - Files changed after a release, with `--next` forgotten, are an error instead of being left out silently.
+  - The summary names the members, also the skipped ones.
+- **`release status`**: how a project stands: git, its (pre-)release and what is not in it, whether an upstream needs a (pre-)release first or it can be released on its own, and whether version and branch are right. `release train status` reports the same for every member, after a verdict on the whole train. Exit code 1 when something is not in order.
+- **The train starts anywhere**: `release-train.yaml` is looked for in the directory and above it, then through the new `train:` in `release.yaml`.
+- **`release --local`**: one project built here against the checkouts of what it pins.
+- **GitHub builds are dispatched only**: `kind: github-tag-push` is gone; such a project is refused before its tag is pushed. Its workflow becomes `workflow_dispatch` without a publish job, and the step `github-dispatch`. An artifact without `as:` keeps its file name.
+- **A pre-release counts when it is finished**: the last step records the built commit in its notes, invisibly. `release` on a finished, unchanged one does nothing; on an unfinished one it goes on with the CI run there is (re-running its failed jobs), or starts one. Pre-releases made before this version count as unfinished once.
+- **An interrupted `--release` is finished by running it again**, wherever it stopped. It always ends on the dev branch.
+- **What does not apply is skipped**: `release`, `--rc`, `--release` and `--next` on a version that is released, has no release notes yet or is already started say so, change nothing and exit 0. `--next` checks before it switches branches, and names commits made after the release that stay on the old branch.
+- **No login is not "no release"**: `release` stops when GitHub does not answer, instead of taking it as "there is no such release".
+- **Pins by commit**: `read.commit` (and `read.commit_file`) says where a pin records the commit it pinned. A re-cut `-pre` moves its tag: `release pins` flags such a pin `MOVED`, and `release pin` re-pins the same tag at its new commit. The train refuses to pin a `-pre` without it; `release pin` warns.
+- **A release candidate wants simplified code**: `release --rc` refuses unless the local tag `simplified` is current: on HEAD, or with only ReleaseIt's own commits after it. `--mark-simplified` moves the tag there instead. `release --next` moves it to the start of the new version. `release train --rc` and `--release` check every member they build before they start, and take the same option.
+
 ## [0.5.0] - 2026-12-16
 
 - **ReleaseIt installs itself**: after `release`, `--rc` and `--release`, ReleaseIt's own release runs `./install.sh`, so `release` on PATH is always the version just released.

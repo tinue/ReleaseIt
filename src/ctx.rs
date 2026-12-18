@@ -4,6 +4,7 @@
 use crate::changelog;
 use crate::config::Config;
 use crate::sh;
+use crate::state::Project;
 use crate::ui::Ui;
 use anyhow::{Context, Result};
 use std::io::Write;
@@ -38,14 +39,19 @@ impl Deref for Ctx {
 
 impl Ctx {
     pub fn new(cfg: Config, root: PathBuf, version: String, ui: Ui) -> Self {
+        let tag = Project { root: &root, cfg: &cfg }.tag(&version);
         Self {
-            tag: format!("{}v{version}", cfg.tag_prefix),
-            pre_tag: format!("{}v{version}-pre", cfg.tag_prefix),
+            pre_tag: crate::pins::pre_tag(&tag),
+            tag,
             cfg,
             root,
             version,
             ui,
         }
+    }
+
+    pub fn project(&self) -> Project<'_> {
+        Project { root: &self.root, cfg: &self.cfg }
     }
 
     /// Run a shell command line from the config (checks, after_bump, …).

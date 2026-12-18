@@ -6,7 +6,7 @@
 //! deleted when its release is promoted, so a release pinned to one breaks.
 
 use crate::config::PinCfg;
-use crate::sh;
+use crate::{git, sh};
 use crate::ui::Ui;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -32,6 +32,59 @@ pub fn pinned(root: &Path, pin: &PinCfg) -> Result<String> {
         .unwrap_or_default())
 }
 
+/// The tag `pin` named at the commit or tag `rev` of the project; None when
+/// the file was not there or said nothing.
+pub fn pinned_at(root: &Path, pin: &PinCfg, rev: &str) -> Option<String> {
+    let root = sh::path_str(root).ok()?;
+    let prefix = sh::try_capture("git", &["-C", root, "rev-parse", "--show-prefix"])?;
+    let file = format!("{rev}:{}", repo_path(&prefix, &pin.read.file));
+    let text = sh::try_capture("git", &["-C", root, "show", &file])?;
+    Some(regex::Regex::new(&pin.read.regex).ok()?.captures(&text)?.get(1)?.as_str().to_string())
+}
+
+/// The commit `pin` currently names (`read.commit`), if it records one.
+pub fn pinned_commit(root: &Path, pin: &PinCfg) -> Result<Option<String>> {
+    let Some(regex) = &pin.read.commit else {
+        return Ok(None);
+    };
+    let file = pin.read.commit_file.as_ref().unwrap_or(&pin.read.file);
+    let path = root.join(file);
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("pin {}: cannot read {}", pin.name, path.display()))?;
+    let re = regex::Regex::new(regex)?;
+    Ok(re
+        .captures(&text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string()))
+}
+
+/// Whether `pin` names `tag` at `commit` (the tag's commit on the upstream's
+/// remote). A pin without `read.commit` is current when it names the tag,
+/// except a `-pre` tag: that one may have moved, and nothing says it has not.
+pub fn current_at(root: &Path, pin: &PinCfg, tag: &str, commit: &str) -> Result<bool> {
+    if pinned(root, pin)? != tag {
+        return Ok(false);
+    }
+    match pinned_commit(root, pin)? {
+        Some(c) => Ok(c.eq_ignore_ascii_case(commit)),
+        None => Ok(pin.read.commit.is_none() && !is_pre(tag)),
+    }
+}
+
+/// Whether the `-pre` tag `tag` the pin names was re-cut since: the commit the
+/// pin records is not `now`, the tag's.
+pub fn moved(root: &Path, pin: &PinCfg, tag: &str, now: Option<&str>) -> Result<bool> {
+    let Some(now) = now.filter(|_| is_pre(tag)) else {
+        return Ok(false);
+    };
+    Ok(pinned_commit(root, pin)?.is_some_and(|had| !now.eq_ignore_ascii_case(&had)))
+}
+
+/// The pre-release tag of the final tag `tag`.
+pub fn pre_tag(tag: &str) -> String {
+    format!("{tag}-pre")
+}
+
 pub fn is_pre(tag: &str) -> bool {
     tag.ends_with("-pre")
 }
@@ -42,6 +95,27 @@ pub fn version_of(tag: &str, prefix: &str) -> Option<Vec<u64>> {
     let v = tag.strip_prefix(prefix)?.strip_prefix('v')?;
     let v = v.strip_suffix("-pre").unwrap_or(v);
     v.split('.').map(|n| n.parse().ok()).collect()
+}
+
+/// The newest version among `tags`, those of other products left out.
+pub fn newest<'a>(tags: impl Iterator<Item = &'a str>, prefix: &str) -> Option<String> {
+    tags.filter_map(|t| version_of(t, prefix).map(|v| (v, t))).max().map(|(_, t)| t.to_string())
+}
+
+/// Whether `new` is a later version than `pinned`, or the release of the
+/// pre-release it names; None when one of them is no version.
+pub fn supersedes(new: &str, pinned: &str, prefix: &str) -> Option<bool> {
+    let (new, have) = (version_of(new, prefix)?, version_of(pinned, prefix)?);
+    Some(new > have || (new == have && is_pre(pinned)))
+}
+
+/// `f` of every pin, in their order. All at the same time: each asks its
+/// upstream's remote.
+pub fn each<T: Send>(pins: &[PinCfg], f: impl Fn(&PinCfg) -> Result<T> + Sync) -> Vec<Result<T>> {
+    std::thread::scope(|s| {
+        let threads: Vec<_> = pins.iter().map(|p| s.spawn(|| f(p))).collect();
+        threads.into_iter().map(|t| t.join().expect("reading a pin")).collect()
+    })
 }
 
 /// The upstream's newest final release and newest pre-release of the pin's
@@ -77,13 +151,8 @@ pub fn upstream(pin: &PinCfg) -> Result<Upstream> {
     let list: Vec<ListedRelease> =
         serde_json::from_str(&json).context("gh release list: unexpected answer")?;
     let newest = |pre: bool| {
-        list.iter()
-            .filter(|r| r.is_prerelease == pre && is_pre(&r.tag_name) == pre)
-            .filter_map(|r| {
-                version_of(&r.tag_name, &pin.tag_prefix).map(|v| (v, r.tag_name.clone()))
-            })
-            .max()
-            .map(|(_, t)| t)
+        let tags = list.iter().filter(|r| r.is_prerelease == pre).map(|r| r.tag_name.as_str());
+        newest(tags.filter(|t| is_pre(t) == pre), &pin.tag_prefix)
     };
     Ok(Upstream {
         final_tag: newest(false),
@@ -96,15 +165,9 @@ pub fn upstream(pin: &PinCfg) -> Result<Upstream> {
 pub fn tag_commit(pin: &PinCfg, tag: &str) -> Result<Option<String>> {
     let plain = format!("refs/tags/{tag}");
     let peeled = format!("{plain}^{{}}");
-    let out = sh::capture("git", &["ls-remote", &pin.remote(), &plain, &peeled])
+    let mut tags = git::remote_tags(Path::new("."), &pin.remote(), &[&plain, &peeled])
         .with_context(|| format!("pin {}: cannot read the tags of {}", pin.name, pin.remote()))?;
-    let refs: Vec<(&str, &str)> = out.lines().filter_map(|l| l.split_once('\t')).collect();
-    let pick = |name: &str| {
-        refs.iter()
-            .find(|(_, r)| *r == name)
-            .map(|(sha, _)| sha.to_string())
-    };
-    let Some(sha) = pick(&peeled).or_else(|| pick(&plain)) else {
+    let Some(sha) = tags.remove(tag) else {
         return Ok(None);
     };
     if !(sha.len() == 40 || sha.len() == 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -120,30 +183,30 @@ pub fn tag_commit(pin: &PinCfg, tag: &str) -> Result<Option<String>> {
 /// One line of `release pins`.
 #[derive(Debug, Clone)]
 pub struct Status {
-    pub name: String,
     pub pinned: String,
     pub upstream: Upstream,
     /// The pinned tag exists on the upstream's remote.
     pub exists: bool,
+    /// The pinned `-pre` tag was re-cut since: the pin's commit is not the
+    /// tag's any more.
+    pub moved: bool,
 }
 
 impl Status {
-    /// Flags: PRE (a pre-release), GONE (no such tag), STALE (a newer final
-    /// release exists).
+    /// Flags: PRE (a pre-release), MOVED (re-cut since it was pinned), GONE
+    /// (no such tag), STALE (a newer final release exists).
     pub fn flags(&self, prefix: &str) -> Vec<&'static str> {
         let mut f = Vec::new();
         if is_pre(&self.pinned) {
             f.push("PRE");
         }
+        if self.moved {
+            f.push("MOVED");
+        }
         if !self.exists {
             f.push("GONE");
         }
-        let newer = match (&self.upstream.final_tag, version_of(&self.pinned, prefix)) {
-            (Some(fin), Some(have)) => version_of(fin, prefix)
-                .is_some_and(|v| v > have || (v == have && is_pre(&self.pinned))),
-            _ => false,
-        };
-        if newer {
+        if self.upstream.final_tag.as_ref().is_some_and(|t| supersedes(t, &self.pinned, prefix).unwrap_or(false)) {
             f.push("STALE");
         }
         f
@@ -152,9 +215,10 @@ impl Status {
 
 pub fn status(root: &Path, pin: &PinCfg) -> Result<Status> {
     let pinned = pinned(root, pin)?;
+    let commit = tag_commit(pin, &pinned)?;
     Ok(Status {
-        name: pin.name.clone(),
-        exists: tag_commit(pin, &pinned)?.is_some(),
+        exists: commit.is_some(),
+        moved: moved(root, pin, &pinned, commit.as_deref())?,
         upstream: upstream(pin)?,
         pinned,
     })
@@ -166,12 +230,12 @@ pub fn print_status(root: &Path, pins: &[PinCfg]) -> Result<()> {
         println!("No pins in release.yaml.");
         return Ok(());
     }
-    for pin in pins {
-        let s = status(root, pin)?;
+    for (pin, s) in pins.iter().zip(each(pins, |p| status(root, p))) {
+        let s = s?;
         let flags = s.flags(&pin.tag_prefix);
         println!(
             "{:<12} {:<24} latest {:<24} pre {:<24} {}",
-            s.name,
+            pin.name,
             s.pinned,
             s.upstream.final_tag.as_deref().unwrap_or("-"),
             s.upstream.pre_tag.as_deref().unwrap_or("-"),
@@ -189,23 +253,19 @@ pub fn print_status(root: &Path, pins: &[PinCfg]) -> Result<()> {
 /// pre-release or to a tag that is gone is refused. Otherwise (a plain
 /// pre-release) it is a warning.
 pub fn guard(root: &Path, pins: &[PinCfg], strict: bool) -> Result<()> {
-    let mut problems = Vec::new();
-    for pin in pins {
+    let problem = |pin: &PinCfg| -> Result<Option<String>> {
         let tag = pinned(root, pin)?;
         if is_pre(&tag) {
-            problems.push(format!(
+            return Ok(Some(format!(
                 "pin {} is the pre-release {tag}, whose tag moves and is deleted when it is released: \
                  `release pin {}` once {} has its release",
                 pin.name, pin.name, pin.repo
-            ));
-        } else if tag_commit(pin, &tag)?.is_none() {
-            problems.push(format!(
-                "pin {}: {} has no tag {tag}",
-                pin.name,
-                pin.remote()
-            ));
+            )));
         }
-    }
+        let there = tag_commit(pin, &tag)?.is_some();
+        Ok((!there).then(|| format!("pin {}: {} has no tag {tag}", pin.name, pin.remote())))
+    };
+    let problems: Vec<String> = each(pins, problem).into_iter().filter_map(Result::transpose).collect::<Result<_>>()?;
     if problems.is_empty() {
         return Ok(());
     }
@@ -234,8 +294,7 @@ fn check_tag(tag: &str) -> Result<()> {
 /// its top.
 fn changed_paths(root: &Path) -> Result<Vec<String>> {
     let top = |args: &[&str]| -> Result<Vec<String>> {
-        let out = sh::capture("git", &[&["-C", sh::path_str(root)?], args].concat())?;
-        Ok(out
+        Ok(git::capture_in(root, args)?
             .lines()
             .map(str::to_string)
             .filter(|l| !l.is_empty())
@@ -277,9 +336,16 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
     }
     let commit = tag_commit(pin, &tag)?
         .with_context(|| format!("pin {}: {} has no tag {tag}", pin.name, pin.remote()))?;
-    if pinned(root, pin)? == tag {
+    if current_at(root, pin, &tag, &commit)? {
         println!("{}: already pinned to {tag}.", pin.name);
         return Ok(None);
+    }
+    if is_pre(&tag) && pin.read.commit.is_none() {
+        eprintln!(
+            "Warning: pin {}: the tag {tag} moves when its pre-release is cut again, and the pin does not record its \
+             commit (`read.commit`): nothing will tell that it is outdated",
+            pin.name
+        );
     }
     let before = changed_paths(root)?;
     if !before.is_empty() {
@@ -293,11 +359,11 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
         .update
         .replace("{tag}", &tag)
         .replace("{commit}", &commit);
+    let subject = crate::state::pin_subject(&pin.name, &tag);
     if ui.dry_run {
         println!("[dry-run] {cmd}");
         println!(
-            "[dry-run] would commit \"Pin {} to {tag}\" and push",
-            pin.name
+            "[dry-run] would commit \"{subject}\" and push"
         );
         return Ok(Some(tag));
     }
@@ -306,7 +372,7 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
         "bash",
         &[
             "-c",
-            &format!("cd {} && {cmd}", shell_quote(sh::path_str(root)?)),
+            &format!("cd {} && {cmd}", sh::quote(sh::path_str(root)?)),
         ],
     )
     .with_context(|| {
@@ -315,33 +381,14 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
             pin.name
         )
     })?;
-    let prefix = sh::capture(
-        "git",
-        &["-C", sh::path_str(root)?, "rev-parse", "--show-prefix"],
-    )?;
-    let allowed: Vec<String> = pin
-        .files
-        .iter()
-        .map(|f| repo_path(&prefix, f))
-        .collect();
+    let prefix = git::capture_in(root, &["rev-parse", "--show-prefix"])?;
     let changed = changed_paths(root)?;
-    let outside: Vec<&String> = changed
-        .iter()
-        .filter(|p| {
-            !allowed
-                .iter()
-                .any(|a| *p == a || p.starts_with(&format!("{}/", a.trim_end_matches('/'))))
-        })
-        .collect();
+    let outside: Vec<&str> = changed.iter().map(String::as_str).filter(|p| !writes(pin, &prefix, p)).collect();
     if !outside.is_empty() {
         bail!(
             "pin {}: the update changed files outside `files` ({}); nothing is committed",
             pin.name,
-            outside
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            outside.join(", ")
         );
     }
     if pinned(root, pin)? != tag {
@@ -349,6 +396,19 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
             "pin {}: after the update, {} still does not name {tag}; nothing is committed",
             pin.name,
             pin.read.file.display()
+        );
+    }
+    if changed.is_empty() {
+        // A -pre tag re-pinned without a way to tell its commit: it had not moved.
+        println!("{}: already pinned to {tag} ({}); nothing changed.", pin.name, &commit[..12]);
+        return Ok(None);
+    }
+    if pin.read.commit.is_some()
+        && !pinned_commit(root, pin)?.is_some_and(|c| c.eq_ignore_ascii_case(&commit))
+    {
+        bail!(
+            "pin {}: after the update, read.commit does not give {commit}; nothing is committed",
+            pin.name
         );
     }
     let root_s = sh::path_str(root)?;
@@ -364,12 +424,18 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
             "commit",
             "-q",
             "-m",
-            &format!("Pin {} to {tag}", pin.name),
+            &subject,
         ],
     )?;
     sh::run("git", &["-C", root_s, "push", "-q"])?;
     println!("{}: pinned to {tag} ({}).", pin.name, &commit[..12]);
     Ok(Some(tag))
+}
+
+/// Whether `path` (from the repository's top) is one the pin of the project
+/// `prefix` deep in its repository writes.
+pub fn writes(pin: &PinCfg, prefix: &str, path: &str) -> bool {
+    pin.files.iter().map(|f| repo_path(prefix, f)).any(|f| path == f || path.starts_with(&format!("{f}/")))
 }
 
 /// `file` (relative to a project directory `prefix` deep in its repository,
@@ -388,10 +454,6 @@ pub fn repo_path(prefix: &str, file: &Path) -> String {
     parts.join("/")
 }
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,13 +468,13 @@ mod tests {
         assert_eq!(version_of("calc-u-59-v1.2.3", "calc-u-1600-"), None);
         assert_eq!(version_of("vX", ""), None);
         let s = |pinned: &str, fin: Option<&str>, exists| Status {
-            name: "x".into(),
             pinned: pinned.into(),
             upstream: Upstream {
                 final_tag: fin.map(String::from),
                 pre_tag: None,
             },
             exists,
+            moved: false,
         };
         assert_eq!(
             s("v0.9.0-pre", Some("v0.9.0"), false).flags(""),
@@ -424,6 +486,8 @@ mod tests {
         );
         assert_eq!(s("v0.8.0", Some("v0.10.0"), true).flags(""), ["STALE"]);
         assert_eq!(s("v0.10.0-pre", Some("v0.9.0"), true).flags(""), ["PRE"]);
+        let moved = Status { moved: true, ..s("v0.10.0-pre", Some("v0.9.0"), true) };
+        assert_eq!(moved.flags(""), ["PRE", "MOVED"]);
         assert!(check_tag("v1.0.0; rm -rf /").is_err() && check_tag("calc-u-1600-v1.0.0").is_ok());
         assert_eq!(repo_path("products/a/", Path::new("../../vendor/x/")), "vendor/x");
         assert_eq!(repo_path("", Path::new("./Cargo.lock")), "Cargo.lock");

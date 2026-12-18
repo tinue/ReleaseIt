@@ -7,6 +7,7 @@ use crate::changelog;
 use crate::ctx::Ctx;
 use crate::git::{self, StashGuard};
 use crate::sh;
+use crate::state::reopen_subject;
 use anyhow::{Result, bail};
 
 pub fn run(ctx: &Ctx) -> Result<()> {
@@ -26,7 +27,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         return Ok(());
     };
     ctx.require_confirm(&format!("Reopen {file}'s {} entry ('- {wip}'), commit and push?", ctx.version))?;
-    ctx.commit_changelog(&new, "reopened entry", &format!("Reopen {} CHANGELOG entry", ctx.version))?;
+    ctx.commit_changelog(&new, "reopened entry", &reopen_subject(&ctx.version))?;
     println!("Done.  {file}'s {} entry is open again; `release --rc` dates it when you're ready.", ctx.version);
     Ok(())
 }

@@ -23,6 +23,9 @@ pub enum Phase<'a> {
     /// `since` is the UTC time (RFC 3339) just before the -pre tag was
     /// pushed, used to tell this run's CI runs from older ones.
     Pre { since: &'a str },
+    /// Going on with a pre-release that was not finished: each CI step with
+    /// the run for the -pre tag's commit `sha`; one that has none is started.
+    Resume { sha: &'a str, since: &'a str },
     /// `release --attach`: a pre-release whose CI step isn't started: it is
     /// the run with this ID.
     Attach(u64),
@@ -38,12 +41,7 @@ pub fn describe(ctx: &Ctx) -> Vec<String> {
             BuildStep::Commands { run, assets } => {
                 format!("run {} command(s) locally, collect {}", run.len(), assets.join(", "))
             }
-            BuildStep::GithubTagPush { workflow, reruns, .. } => {
-                format!(
-                    "wait for {workflow} (triggered by the {} tag push; it publishes the pre-release), re-run failed jobs up to {reruns}×",
-                    ctx.pre_tag
-                )
-            }
+            BuildStep::GithubTagPush { workflow, .. } => format!("{workflow}: github-tag-push, not supported any more"),
             BuildStep::GithubDispatch { workflow, artifacts, reruns, .. } => {
                 format!(
                     "dispatch {workflow} at {}, wait (re-run failed jobs up to {reruns}×), download {} artifact(s)",
@@ -76,6 +74,11 @@ pub fn run(ctx: &Ctx, phase: Phase, work: &Path) -> Result<Vec<PathBuf>> {
             let sha = crate::git::head()?;
             for step in steps.iter().filter_map(BuildStep::ci) {
                 pending.push(ci::start(ctx, step, &sha, since)?);
+            }
+        }
+        Phase::Resume { sha, since } => {
+            for step in steps.iter().filter_map(BuildStep::ci) {
+                pending.push(ci::resume(ctx, step, sha, since)?);
             }
         }
         Phase::Attach(run_id) => pending.extend(steps.iter().filter_map(BuildStep::ci).map(|s| ci::attach(s, run_id))),

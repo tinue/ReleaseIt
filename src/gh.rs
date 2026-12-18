@@ -2,8 +2,9 @@
 
 use crate::ctx::Ctx;
 use crate::sh;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,6 +15,8 @@ pub struct Release {
     pub is_draft: bool,
     pub assets: Vec<Asset>,
     pub url: String,
+    #[serde(default)]
+    pub body: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -25,19 +28,56 @@ impl Release {
     pub fn asset_names(&self) -> Vec<String> {
         self.assets.iter().map(|a| a.name.clone()).collect()
     }
+
+    /// The commit this pre-release was built from, recorded when it was
+    /// finished (`finish_pre`).
+    pub fn built_commit(&self) -> Option<String> {
+        let re = regex::Regex::new(r"<!-- releaseit: built ([0-9a-f]+) -->").unwrap();
+        Some(re.captures(&self.body)?[1].to_string())
+    }
 }
 
 pub fn require() -> Result<()> {
     sh::require_tool("gh", "Install with: brew install gh  (then: gh auth login)")
 }
 
-/// The release for `tag`, or `None` if there is none.
-pub fn view(tag: &str) -> Option<Release> {
-    let json = sh::try_capture(
-        "gh",
-        &["release", "view", tag, "--json", "isPrerelease,isDraft,assets,url"],
-    )?;
-    serde_json::from_str(&json).ok()
+/// `gh` is there and logged in.
+pub fn require_login() -> Result<()> {
+    require()?;
+    let (ok, _, err) = sh::output_in(Path::new("."), "gh", &["auth", "status"])?;
+    if !ok {
+        bail!("gh is not logged in (gh auth login): {}", err.trim());
+    }
+    Ok(())
+}
+
+/// The release for `tag` of the repository here, or `None` if there is none.
+pub fn view(tag: &str) -> Result<Option<Release>> {
+    view_in(Path::new("."), tag)
+}
+
+/// The release for `tag` of the repository at `dir`, or `None` if there is
+/// none. Only GitHub's own "release not found" means none: no login or no
+/// connection is an error, never "not released".
+pub fn view_in(dir: &Path, tag: &str) -> Result<Option<Release>> {
+    let args = ["release", "view", tag, "--json", "isPrerelease,isDraft,assets,url,body"];
+    let (ok, out, err) = sh::output_in(dir, "gh", &args)?;
+    if ok {
+        return Ok(Some(serde_json::from_str(&out).context("gh release view: unexpected answer")?));
+    }
+    if err.contains("release not found") {
+        return Ok(None);
+    }
+    bail!("cannot ask GitHub for the release {tag}: {}", err.trim());
+}
+
+/// The last step of a pre-release: record in its notes, invisibly, that it
+/// was built from `commit`. Without it the pre-release counts as unfinished.
+/// The promotion writes the notes again, so no release carries it.
+pub fn finish_pre(ctx: &Ctx, commit: &str) -> Result<()> {
+    let mut notes = tempfile::NamedTempFile::new()?;
+    write!(notes, "{}\n<!-- releaseit: built {commit} -->\n", ctx.release_notes()?)?;
+    ctx.run("gh", &["release", "edit", &ctx.pre_tag, "--notes-file", sh::path_str(notes.path())?])
 }
 
 /// Create or update the pre-release for `ctx.pre_tag` with `assets`.
@@ -45,7 +85,7 @@ pub fn publish_pre(ctx: &Ctx, assets: &[&str]) -> Result<()> {
     let notes = ctx.notes_file()?;
     let notes_path = sh::path_str(notes.path())?;
     let title = format!("{} (pre-release)", ctx.cfg.title(&ctx.version));
-    if let Some(existing) = view(&ctx.pre_tag) {
+    if let Some(existing) = view(&ctx.pre_tag)? {
         println!("Pre-release {} exists — updating…", ctx.pre_tag);
         ctx.run(
             "gh",
@@ -82,6 +122,9 @@ pub fn publish_pre(ctx: &Ctx, assets: &[&str]) -> Result<()> {
 struct Run {
     database_id: u64,
     head_sha: String,
+    /// For a dispatched run the branch or tag it was dispatched at.
+    #[serde(default)]
+    head_branch: String,
     created_at: String,
 }
 
@@ -93,40 +136,97 @@ pub fn dispatched_run_id(output: &str) -> Option<u64> {
     re.captures(output)?.get(1)?.as_str().parse().ok()
 }
 
-/// How long `find_run` keeps looking. GitHub's run list by commit can lag
-/// the run itself by well over a minute.
-const FIND_RUN_TIMEOUT: Duration = Duration::from_secs(300);
+/// How often, every 2 s, `find_run` looks: 5 minutes. GitHub's run list by
+/// commit can lag the run itself by well over a minute.
+const FIND_RUN_TRIES: u32 = 150;
+/// The same for `existing_run`, every 5 s: a minute.
+const EXISTING_RUN_TRIES: u32 = 12;
+
+/// Wait `secs` before asking GitHub again. RELEASEIT_POLL_SECS overrides it
+/// (the tests set 0).
+fn pause(secs: u64) {
+    let secs = std::env::var("RELEASEIT_POLL_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(secs);
+    std::thread::sleep(Duration::from_secs(secs));
+}
+
+/// The newest run of `workflow` dispatched at `tag` for commit `sha`, if
+/// GitHub has one: looked for again for a while, as it lists a run late.
+pub fn existing_run(workflow: &str, tag: &str, sha: &str) -> Option<u64> {
+    poll_run(workflow, sha, EXISTING_RUN_TRIES, 5, |r| r.head_branch == tag)
+}
+
+/// The newest dispatched run of `workflow` for commit `sha` that is `wanted`,
+/// looked for `tries` times, every `secs` seconds.
+fn poll_run(workflow: &str, sha: &str, tries: u32, secs: u64, wanted: impl Fn(&Run) -> bool) -> Option<u64> {
+    for i in 0..tries {
+        if i > 0 {
+            pause(secs);
+        }
+        let newest = runs_of(workflow, sha).into_iter().filter(|r| wanted(r)).max_by(|a, b| a.created_at.cmp(&b.created_at));
+        if let Some(r) = newest {
+            return Some(r.database_id);
+        }
+    }
+    None
+}
+
+/// The dispatched runs of `workflow` for commit `sha` GitHub lists now.
+fn runs_of(workflow: &str, sha: &str) -> Vec<Run> {
+    let json = sh::try_capture(
+        "gh",
+        &[
+            "run", "list", &format!("--workflow={workflow}"), "--event=workflow_dispatch",
+            &format!("--commit={sha}"), "--json", "databaseId,headSha,headBranch,createdAt",
+        ],
+    );
+    let runs: Vec<Run> = json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    runs.into_iter().filter(|r| r.head_sha == sha).collect()
+}
+
+/// Make the run `id` one that can still succeed: one that failed has its
+/// failed jobs re-run. False when it cannot: cancelled, or too old for GitHub
+/// to re-run.
+pub fn revive(run_id: u64) -> bool {
+    let id = run_id.to_string();
+    let Some(state) = asking_again(run_id, || run_state(&id)) else {
+        return false;
+    };
+    match (state.status.as_str(), state.conclusion.as_deref()) {
+        ("completed", Some("success")) => true,
+        ("completed", Some("cancelled")) => false,
+        ("completed", _) => {
+            println!("CI run {run_id} failed; re-running its failed jobs…");
+            rerun_failed(&id).is_ok()
+        }
+        _ => true,
+    }
+}
+
+/// Re-run the failed jobs of run `id`, and wait until GitHub shows the new
+/// attempt: `gh run watch` would report the finished one again.
+fn rerun_failed(id: &str) -> Result<()> {
+    sh::run("gh", &["run", "rerun", id, "--failed"])?;
+    for _ in 0..30 {
+        if run_state(id).is_some_and(|s| s.status != "completed") {
+            break;
+        }
+        pause(2);
+    }
+    Ok(())
+}
 
 /// Find the workflow run for `sha` created at or after `since` (RFC 3339,
 /// UTC — GitHub's createdAt format, so plain string comparison orders them).
-/// Polls for up to `FIND_RUN_TIMEOUT`, since a run can take a while to be
-/// listed. Used when the run's ID isn't known (tag-push workflows, or a
-/// dispatch that reported no run).
-pub fn find_run(workflow: &str, event: &str, sha: &str, since: &str) -> Result<u64> {
-    let start = std::time::Instant::now();
-    while start.elapsed() < FIND_RUN_TIMEOUT {
-        if let Some(json) = sh::try_capture(
-            "gh",
-            &[
-                "run", "list", &format!("--workflow={workflow}"), &format!("--event={event}"),
-                &format!("--commit={sha}"), "--json", "databaseId,headSha,createdAt",
-            ],
-        ) {
-            let runs: Vec<Run> = serde_json::from_str(&json).unwrap_or_default();
-            if let Some(r) = runs
-                .iter()
-                .filter(|r| r.head_sha == sha && r.created_at.as_str() >= since)
-                .max_by(|a, b| a.created_at.cmp(&b.created_at))
-            {
-                return Ok(r.database_id);
-            }
-        }
-        std::thread::sleep(Duration::from_secs(2));
+/// Polls up to `FIND_RUN_TRIES` times, since a run can take a while to be
+/// listed. Used when the dispatch reported no run.
+pub fn find_run(workflow: &str, sha: &str, since: &str) -> Result<u64> {
+    if let Some(id) = poll_run(workflow, sha, FIND_RUN_TRIES, 2, |r| r.created_at.as_str() >= since) {
+        return Ok(id);
     }
     bail!(
-        "no {workflow} run for commit {} appeared within {}s.\n  Check manually:  gh run list --workflow={workflow}",
+        "no {workflow} run for commit {} appeared within {} minutes.\n  Check manually:  gh run list --workflow={workflow}",
         crate::git::short(sha),
-        FIND_RUN_TIMEOUT.as_secs()
+        FIND_RUN_TRIES * 2 / 60
     );
 }
 
@@ -295,7 +395,7 @@ fn asking_again<T>(run_id: u64, mut ask: impl FnMut() -> Option<T>) -> Option<T>
             return Some(answer);
         }
         println!("Could not get CI run {run_id} from GitHub; asking again in {secs} s…");
-        std::thread::sleep(Duration::from_secs(secs));
+        pause(secs);
     }
     ask()
 }
@@ -330,7 +430,7 @@ pub fn watch(run_id: u64, what: &str, reruns: Reruns) -> Result<()> {
             None => bail!(
                 "GitHub did not report on CI run {run_id} for {what} after {} tries.\n  \
                  The run may well be going on:  gh run view {run_id}\n  \
-                 Finish this pre-release with it later:  release --attach {run_id}",
+                 To go on with it later, run `release` again.",
                 LOOKUP_RETRY_SECS.len() + 1
             ),
         };
@@ -339,8 +439,8 @@ pub fn watch(run_id: u64, what: &str, reruns: Reruns) -> Result<()> {
         let give_up = |why: String| {
             anyhow::anyhow!(
                 "CI run {run_id} for {what} failed{why}.\n  View logs:   gh run view {run_id} --log-failed\n  \
-                 Fix the problem, then re-run `release` to re-cut the pre-release,\n  \
-                 or re-run the run on GitHub and finish with:  release --attach {run_id}"
+                 Fix the problem, commit and push: `release` then cuts the pre-release again.\n  \
+                 If it was a passing failure, just run `release` again: it re-runs the failed jobs and goes on."
             )
         };
         match after_failure(conclusion, &jobs, reruns.never_in, left) {
@@ -351,15 +451,7 @@ pub fn watch(run_id: u64, what: &str, reruns: Reruns) -> Result<()> {
                     failed.join(", "),
                     if left == 1 { "" } else { "s" }
                 );
-                sh::run("gh", &["run", "rerun", &id, "--failed"])?;
-                // Until GitHub shows the new attempt, `gh run watch` would
-                // report the finished one again.
-                for _ in 0..30 {
-                    if run_state(&id).is_some_and(|s| s.status != "completed") {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_secs(2));
-                }
+                rerun_failed(&id)?;
             }
             AfterFailure::Permanent(steps) => {
                 return Err(give_up(format!(

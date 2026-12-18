@@ -1,6 +1,7 @@
 # Proposal: early refusals, a train pre-flight check, resuming a train, the release date, small fixes
 
-Status: proposed (2026-12-08), not implemented. Found while running the first
+Status: superseded by `proposal-train-use-cases.md` (2026-12-18), which takes in
+its open points. Proposed 2026-12-08, not implemented. Found while running the first
 `release train run` over cuasm, Sharp-Data-Exchange, Calc-U-SDK and the
 Calc-U emulators.
 

@@ -18,3 +18,6 @@ checks:
 # binaries, so nothing else would replace ~/Applications/release.
 release:
   post_release: ["./install.sh"]
+
+# `release --local`: this checkout's release and renew-certs into ~/Applications.
+local_build: ["./install.sh"]

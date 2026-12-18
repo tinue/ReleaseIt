@@ -35,8 +35,12 @@ impl VersionFile {
     }
 
     pub fn read(&self, root: &Path) -> Result<String> {
-        let text = self.load(root)?;
-        read_from(&self.re, &text)
+        self.read_text(&self.load(root)?)
+    }
+
+    /// The version in `text`, the file's contents at some commit.
+    pub fn read_text(&self, text: &str) -> Result<String> {
+        read_from(&self.re, text)
             .with_context(|| format!("could not read the version from {}", self.path.display()))
     }
 

@@ -85,6 +85,17 @@ pub fn capture_all(prog: &str, args: &[&str]) -> Result<(bool, String)> {
     Ok((out.status.success(), text))
 }
 
+/// Run in `dir` and capture: whether it succeeded, stdout and stderr.
+pub fn output_in(dir: &Path, prog: &str, args: &[&str]) -> Result<(bool, String, String)> {
+    let out = Command::new(prog)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .with_context(|| format!("failed to start `{prog}`"))?;
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    Ok((out.status.success(), text(&out.stdout), text(&out.stderr)))
+}
+
 /// Run with `stdin` fed to the child and `env` added; return stdout. On
 /// failure the error carries the child's stderr. For secrets, which must
 /// not appear on a command line.

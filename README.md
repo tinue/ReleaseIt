@@ -33,24 +33,36 @@ the 1Password CLI `op` (`brew install 1password-cli`, with *Integrate with
 
 ```
 release                 pre-release: build, publish/update GitHub pre-release vX.Y.Z-pre
-release --rc            release candidate: date the CHANGELOG entry, then as above
+release --rc            release candidate: date the CHANGELOG entry, then as above;
+                        wants the local tag `simplified` to be current
 release --reopen        undo --rc: the CHANGELOG entry is open again
 release --release       promote vX.Y.Z-pre to vX.Y.Z in place
 release --next          start the next cycle: cut dev-X.Y.Z from main, bump the version
 release --build-only    checks + local build steps only (no git, GitHub or notarization)
+release --local         build and install here, against the checkouts of what it pins
 release --attach RUN    finish the pre-release with CI run RUN, started earlier
 release ios             iOS TestFlight upload            (projects with an appstore: section)
 release ios --release   App Store Connect version setup
+release status          how it stands: git, release, upstreams, version and branch
 release pins            the releases this project pins, against their upstreams
 release pin NAME [TAG]  re-pin NAME (default: its upstream's newest release); commit, push
-release train status    several projects, in the order of their pins (release-train.yaml)
-release train run       … re-pinned and released one after the other
-release train local     … built from their checkouts (--check, --strict)
+release train           several projects, in the order of their pins (release-train.yaml):
+                        pre-releases; --rc, --release, --next, --local as for one project
+release train status    how the train and each of them stand
 ```
 
 Global options: `--dry-run` prints every state-changing action instead of
 running it, `-y/--yes` answers all prompts with yes, `-C <dir>` runs as if
 started there.
+
+A mode that does not apply to the version's state says why, changes nothing and
+exits 0. What counts is origin, the GitHub release and the CHANGELOG:
+
+| The version is | because | `release`, `--rc`, `--release` | `--next` |
+|---|---|---|---|
+| released | its tag and its GitHub release exist | skip | starts the next one |
+| empty | its CHANGELOG entry is empty or missing | skip; commits since the last release are counted, in case the notes were forgotten | skip |
+| open | its CHANGELOG entry has text | run | skip |
 
 1. **`release`**, any number of times while work continues. Runs from a
    development branch that is pushed, has no staged changes and fast-forwards
@@ -60,10 +72,18 @@ started there.
    with `-f` on every re-cut), runs the build steps and publishes all assets to
    the GitHub pre-release of that tag. A re-cut replaces the assets: one an
    earlier run uploaded and this build does not have is removed.
+   As the last step the built commit is recorded in the pre-release's notes,
+   invisibly: only then does it count as finished. `release` again without a
+   change since does nothing (in a repository with several products a commit
+   to another product is no change); to build again, commit something, an
+   empty commit will do. An unfinished one (CI failed, `release` was stopped)
+   is gone on with: `release` waits for the commit's CI run, re-runs its
+   failed jobs or just collects it, and dispatches a new one if there is none
+   or it was cancelled. What is built only on this Mac is built again.
    When GitHub can't report on the CI run (it can answer 404 for a run it just
    started), `release` asks again for about 2 minutes before it stops.
-   **`release --attach <run>`** (a run number or URL) finishes a pre-release
-   whose `release` stopped after starting CI: it waits for that run (re-running
+   **`release --attach <run>`** (a run number or URL) does that with a run you
+   name. It finishes a pre-release whose `release` stopped after starting CI: it waits for that run (re-running
    failed jobs as usual), collects its artifacts, runs the local build steps
    and publishes, without moving the tag, dispatching or running the checks.
    The run must have built the commit the `-pre` tag points at on origin, the
@@ -76,6 +96,13 @@ started there.
    the dated header goes back to `- <wip_marker>`, committed and pushed. The
    `-pre` tag and pre-release stay; the next `release` re-cuts them. Refused
    once `vX.Y.Z` exists.
+   **The tag `simplified`** says how far the code was simplified. `--rc`
+   refuses, before it changes anything, unless that tag is current: on HEAD, or
+   with only ReleaseIt's own commits after it (dates, version bumps, re-pins).
+   It looks at nothing but the tag, which is local, never pushed, and one for
+   the whole repository. After simplifying, move it with
+   `git tag -f simplified HEAD`. `release --rc --mark-simplified` goes on
+   without: it moves the tag to the candidate's commit itself.
 3. **`release --release`**, once the release candidate is good. Requires the
    CHANGELOG entry to be dated and the pre-release to exist (with assets, if
    the project has build steps).
@@ -87,10 +114,16 @@ started there.
    pre-release onto that tag **in place** (`gh release edit --tag`): same
    release object, same assets, no rebuild, no re-upload. The `-pre` tag is
    deleted, the result verified.
+   Stopped at any point, it is finished by running it again; until then the
+   version does not count as released, and every other mode says so.
 4. **`release --next [--version X.Y.Z]`**: from main, cut
    `dev-<next>` (default bump per config), bump the version file, run
    `after_bump`, insert a new `## [<next>] - <wip_marker>` section, commit,
-   push. If the checkout is listed in `~/Development/1-ProjectList/repositories.yaml`
+   push, and move the local tag `simplified` there: the squash-merge left the
+   old one outside the new branch's history. Commits made on the old branch after the release are not on the new
+   one; `--next` names the `git cherry-pick` that brings them over. Without
+   `--version`, a version that is started already is left alone.
+   If the checkout is listed in `~/Development/1-ProjectList/repositories.yaml`
    (`dir=` relative to `~/Development`), its `branch=` there is set to the new
    branch, and that file alone is committed and pushed (`RELEASEIT_PROJECT_LIST`
    names another file). A file with changes of its own is updated but not
@@ -176,8 +209,7 @@ an error, but the release stays published.
 
 `install`: once `release` or `release --rc` has published the pre-release,
 the build is installed on the Mac that ran it, from this build's assets: the
-files this run built, or, when CI published the release itself
-(`github-tag-push`), downloaded from the pre-release. The `.app` of every
+files this run built or collected from CI. The `.app` of every
 `.dmg` asset goes into `apps_dir`, the app a later download of the DMG would
 give; it must pass `codesign --verify` and Gatekeeper (`spctl`), a running copy
 is quit first and started again afterwards (the app must be gone within 10
@@ -205,8 +237,11 @@ If any step fails, nothing is published.
 |---|---|---|
 | `commands` | local | `run:` shell commands, then upload files matching `assets:` globs |
 | `xcode-dmg` | local | Xcode archive (arm64) → Developer ID export → DMG (create-dmg) → codesign → notarize + staple (not in `--build-only`) |
-| `github-dispatch` | CI | `gh workflow run <workflow> --ref vX.Y.Z-pre`, wait, download the run's artifacts, copy each to its asset name |
-| `github-tag-push` | CI | the workflow triggers on the `-pre` tag push and publishes the release itself; `release` only waits for it |
+| `github-dispatch` | CI | `gh workflow run <workflow> --ref vX.Y.Z-pre`, wait, download the run's artifacts, copy each to its asset name (`as:`; default: the file's own name) |
+
+GitHub starts no build by itself: a workflow has `workflow_dispatch` as its only
+trigger and no publish job. (`kind: github-tag-push`, for a workflow started by
+the `-pre` tag's push, is gone and refused.)
 
 ```yaml
 build:
@@ -221,8 +256,6 @@ build:
     workflow: build.yml
     artifacts:
       - { artifact: myapp-linux-x86_64, file: "MyApp-*.AppImage", as: MyApp-linux-x86_64.AppImage, executable: true }
-  - kind: github-tag-push
-    workflow: release.yml
   - kind: commands
     run: ["./gradlew clean buildPlugin"]
     assets: ["build/distributions/*.zip"]
@@ -230,7 +263,7 @@ build:
 
 When a CI run fails, `release` re-runs its failed jobs (`gh run rerun
 --failed`; the jobs that passed keep their artifacts) up to `reruns` times
-(default 2, on `github-dispatch` and `github-tag-push`), so a download that
+(default 2), so a download that
 failed for a moment does not cost the whole run. A cancelled run is never
 re-run, and neither is one that failed in a step running the project's own
 code: a build or test failure would only fail again. Those steps are named by
@@ -292,11 +325,49 @@ With `branching: trunk`:
   moved on since (another product's work), then retargets the GitHub release
   as usual.
 - `--next` cuts no branch: it bumps the version on the branch it runs on and
-  commits "Bump <name> version to X.Y.Z".
+  commits "Bump <name> version to X.Y.Z". The tag `simplified` moves along only
+  if it was current: otherwise commits after it, maybe another product's, are
+  still to be simplified.
 - A patch of an older version runs on a maintenance branch cut from its
   release tag (`git switch -c calc-u-59/2.4.x calc-u-59-v2.4.0`).
 
 `branching: dev` (the default) is the cycle described above, unchanged.
+
+## How it stands: `release status`
+
+`release status` reports on one project, `release train status` first on the
+whole train and then on every member in train order. Both only read (they fetch
+branches and tags) and take no mode option.
+
+```
+sde 1.1.0  (/…/Sharp-Data-Exchange)
+  git       clean, pushed
+  release   not in sync: 3 files changed since v1.1.0-pre (on GitHub: pre-release v1.1.0-pre)
+  upstream  cuasm v1.1.0-pre: needs a pre-release first (4 files changed since v1.1.0-pre)
+            waits for cuasm: pre-release it first
+  next      ok: 1.1.0 is in progress on 'dev-1.1.0'
+```
+
+- **git**: the repository: uncommitted, unpushed or missing commits, a branch
+  no release is made from, a main that is ahead.
+- **release**: released, release candidate, pre-release, or not in sync:
+  something was changed (committed, uncommitted, or on origin and not pulled)
+  that is not in the (pre-)release on GitHub. Files of another product in the
+  same repository do not count.
+- **upstream**: for each pin whether its upstream needs a (pre-)release first,
+  the pin is to be renewed, or all is well; the last line says whether the
+  project can be released on its own now. The upstreams' checkouts are found
+  through the train file; without one, their GitHub releases decide. An
+  upstream can be released by itself or with the train.
+- **next**: whether version and branch are right: released and unchanged since,
+  or a version under way on its branch. `NOT OK` when a released version was
+  changed (`release --next` was forgotten), origin has a later dev branch, or
+  branch and version do not match.
+
+The exit code is 0 when `release` or `release train` could start, also when
+there is something to pre-release or an upstream to wait for. It is 1 when
+something is not in order (after the full report), or when the status cannot be
+read, e.g. because of a broken `release.yaml`.
 
 ## Pins and the release train
 
@@ -314,21 +385,33 @@ pins:
     files: [install.sh]
 ```
 
+`read` may also say where the pin records the commit it pinned:
+`commit: <regex>` (group 1: the commit), in `commit_file` (default: `file`),
+e.g. `commit: 'Calc-U-Asm\?tag=[^#]+#([0-9a-f]+)'` with `commit_file: Cargo.lock`.
+A `-pre` tag moves whenever its pre-release is re-cut; with the commit,
+ReleaseIt knows whether the pin still names the build the tag names now.
+
 - **`release pins`** lists each pin with the upstream's newest release and
-  pre-release, flagged `PRE` (pinned to a `-pre`), `GONE` (no such tag on the
-  remote) or `STALE` (a newer release exists).
+  pre-release, flagged `PRE` (pinned to a `-pre`), `MOVED` (that `-pre` was
+  re-cut since: the pinned commit is not its tag's any more), `GONE` (no such
+  tag on the remote) or `STALE` (a newer release exists).
 - **`release pin NAME [TAG]`** runs `update` with `{tag}` and `{commit}` (the
   tag's commit on `remote`, 40 or 64 hex digits for a SHA-256 repository).
   The command writes the pin and verifies what it pinned (digests, lock
   files), exiting non-zero on a mismatch. The change must stay within `files`
-  and `read` must then name the tag; it is committed as "Pin NAME to TAG" and
-  pushed. The working tree must be clean.
+  and `read` must then name the tag (and, with `read.commit`, the commit); it
+  is committed as "Pin NAME to TAG" and pushed. The working tree must be
+  clean. A pin already naming the tag is left alone, unless the tag is a
+  `-pre` that moved (or, without `read.commit`, might have): then `update`
+  runs again, and when it changes nothing, nothing is committed.
 - **Guards:** `--rc` and `--release` refuse while a pin names a `-pre` tag (it
   moves while re-cut and is deleted at promotion) or a tag the remote does not
-  have; a plain `release` warns.
+  have; a plain `release` warns. Only `release train --rc` may make a candidate
+  on its upstreams' candidates. `release pin` warns when it pins a `-pre` and
+  the pin has no `read.commit`.
 
 Projects that pin each other are released in order by **`release train`**,
-from a `release-train.yaml` (`-f FILE` for another):
+from a `release-train.yaml`:
 
 ```yaml
 groups:                             # names for sets of members, for --only, --skip, --pin-only
@@ -343,47 +426,82 @@ members:
     pins: [ … ]                     # as in release.yaml
 ```
 
+It can be started from any member. The file is the one of `-f FILE`; else a
+`release-train.yaml` in the directory or above it, up to the repository's top;
+else the one the project's `release.yaml` names, relative to itself:
+
+```yaml
+train: ../Calc-U/release-train.yaml   # must list this project
+```
+
 A pin's upstream is the member whose origin is `repo` (or `remote`) and whose
 `tag_prefix` matches; it goes first. Pins to projects outside the train are
 left alone; a cycle is an error naming its members.
 
-- **`release train status`**: per member, in order, its version, whether it is
-  released, its commits since the last release (not counting ReleaseIt's own
-  bump and date commits) and its pins.
-- **`release train run [--from M] [--only M…] [--skip M…] [--pin-only M…]`**: per member,
-  asking first: when a pin's upstream has a newer release, `release --next` (if
-  the member's version is released), `release pin`, then `release --rc` and
-  `release --release`; a member with nothing new is skipped. A released member
-  is also re-released when what its pins write changed since its release: two
-  products pinning one vendored library are both released after the first one
-  re-pins it. A version opened only for a re-pin has no release notes, and what
-  the re-pin fixes is for a person to say: the plan warns, and the train stops
-  before `release --rc` until the CHANGELOG entry is written and pushed (under
-  `-y` it ends there; `--from M` continues). At the end it
-  offers `--next` for the members it released (under `-y` it only lists the
-  commands: a new version is not a question `-y` answers).
-  `--only`, `--skip` and `--pin-only` take member or group names.
-  `--pin-only M…` re-pins those members to what the train released (commit,
-  push) and releases none of them: their releases follow by hand. A `release: false` member is
-  never changed: `run` prints its pins' update commands, to be run within its
-  own publishing procedure (a website that publishes on push). Every decision is read from the
-  repositories, so after a failure fix it and run again. `--dry-run` shows the
-  plan. Before anything else, every member it may release or re-pin must be
-  clean and pushed (as `local --strict` checks); otherwise it lists every
-  problem and starts nothing.
-- **`release train local [--check | --strict] [--from M] [--only M…] [--skip M…]`**:
-  builds the members from their checkouts, in train order, to try a change in
-  an upstream with its downstreams before any release. Per member: each pin's
-  `local` command, with `{path}` the upstream member's absolute path (pins to
-  projects outside the train have none), then the member's `local_build`
-  commands, all from its root. No git, no GitHub, no prompts; the first failing
-  command stops it, and the summary lists each member's HEAD and whether it is
-  dirty. A member with `--only` uses its upstreams' checkouts as they are,
-  without building them. By default the checkouts are built as they are;
-  `--check` first requires every selected member to have no uncommitted
-  changes, `--strict` also that its branch is pushed and not behind its
-  upstream (fetched). A strict local build used the commits a following
-  `release train run` releases.
+The options are the single project's, for every member, upstreams first:
+
+| | |
+|---|---|
+| `release train` | pre-releases; each pin to a member goes to its `-pre`, at the commit the tag names now |
+| `release train --rc` | release candidates, pinned the same way |
+| `release train --release` | the candidates released: re-pinned to the upstreams' releases, built again if that changed them, promoted |
+| `release train --next` | the next version of every released member |
+| `release train --local` | the members built from their checkouts |
+| `release train status` | how the train and each member stand ([below](#how-it-stands-release-status)) |
+
+A downstream of a member in the train is therefore built twice, as the candidate
+and on the final pins: no release ever names a `-pre`, and what is released is
+what was built.
+
+`--from M` starts at a member, `--only M…` and `--skip M…` choose some,
+`--pin-only M…` re-pins members (commit, push) and releases none of them. All
+take member names, all but `--from` also group names.
+
+**The plan.** Before it changes anything the train reads all members and decides
+what each does. `--dry-run` prints that plan. Members that are released or
+empty, or whose build is finished and current, are skipped. It does not start,
+and lists every problem at once, when
+
+- a member that takes part is not clean and pushed, is on the wrong branch, or
+  main cannot be fast-forwarded to it;
+- origin has a newer dev branch than the one checked out;
+- a released or empty member has something new to take: an upstream in this
+  train, an upstream that needs a new version itself, or a release newer than
+  its pin. It needs a version with release notes, and those are for a person to
+  write: the message has the commands and the line to add. `--skip M` leaves it
+  on its last release, and the train says who misses what;
+- files of a released member changed since its release: `--next` was forgotten
+  (changes to files shared by several products are a warning);
+- `--release`: a member has no finished candidate of what it is now. Only a
+  re-pin by an earlier, stopped `--release` may have changed it;
+- `--rc`, `--release`: a pin to a project outside the train is a `-pre`, or its tag is gone;
+- `--rc`, `--release`: the tag `simplified` of a member that is built is not
+  current. `--mark-simplified` moves the tags instead, as for one project;
+- a pin would name a `-pre` and has no `read.commit`;
+- a member's `--release` was interrupted (`train --release` finishes it).
+
+It asks before each member (`-y` answers yes). After a failure, run the same
+command again: everything is read from the repositories, so it goes on where it
+stopped. After `--release` it asks once whether to start the next versions;
+under `-y` it only names the command.
+
+A `release: false` member is never changed: after `--release` the train prints
+its pins' update commands, to be run within its own publishing procedure (a
+website that publishes on push).
+
+**Building locally.** `release train --local` builds the members' checkouts as
+they are, whatever their state, to try a change in an upstream with its
+downstreams before any release. Per member: each pin's `local` command, with
+`{path}` the upstream member's absolute path (pins to projects outside the train
+have none), then the member's `local_build` commands, all from its root. It
+changes nothing in git or on GitHub and does not ask; the first failing command
+stops it, and the summary lists each member's HEAD and whether it is dirty. At
+the end it names the members a pre-release train would stop for. `--check`
+first requires the selected members to have no uncommitted changes, `--strict`
+also that they are pushed and not behind.
+
+`release --local` does the same for one project: against its upstreams'
+checkouts, found through the train file, which it lists but does not build.
 
   ```yaml
   pins:

@@ -4,64 +4,16 @@
 
 mod common;
 
-use common::FakeGh;
+use common::{FAKE_GH, FakeGh, git, simplified};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-
-const FAKE_GH: &str = r#"#!/bin/bash
-# Minimal gh stand-in. State: $GH_STATE/<tag>.json; log: $GH_STATE/log.
-echo "$*" >> "$GH_STATE/log"
-case "$1 $2" in
-  "release view")
-    f="$GH_STATE/$3.json"; [ -f "$f" ] || exit 1; cat "$f" ;;
-  "release create")
-    tag="$3"; shift 3; assets=""
-    while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do assets="$assets${assets:+,}{\"name\":\"$(basename "$1")\"}"; shift; done
-    pre=false; for a in "$@"; do [ "$a" = "--prerelease" ] && pre=true; done
-    echo "{\"isPrerelease\":$pre,\"isDraft\":false,\"assets\":[$assets],\"url\":\"https://x/$tag\"}" > "$GH_STATE/$tag.json" ;;
-  "release edit")
-    tag="$3"; shift 3; new="$tag"; pre=""
-    while [ $# -gt 0 ]; do
-      case "$1" in --tag) new="$2"; shift ;; --prerelease=false) pre=false ;; --prerelease) pre=true ;; esac; shift
-    done
-    j=$(cat "$GH_STATE/$tag.json")
-    [ -n "$pre" ] && j=$(echo "$j" | sed -E "s/\"isPrerelease\":(true|false)/\"isPrerelease\":$pre/")
-    echo "$j" | sed "s#https://x/$tag#https://x/$new#" > "$GH_STATE/$new.json"
-    [ "$new" != "$tag" ] && rm "$GH_STATE/$tag.json"; true ;;
-  "release upload") ;;
-  "release download") cp "$GH_STATE/files/$5" "$7/" ;;
-  "workflow run")
-    # Recent gh reports the run it started; older gh (no-run-url) does not.
-    if [ ! -e "$GH_STATE/no-run-url" ]; then echo "https://github.com/me/demo/actions/runs/43"; fi ;;
-  "workflow view") if [ -e "$GH_STATE/no-workflow" ]; then exit 1; fi ;;
-  "run list")
-    echo "[{\"databaseId\":7,\"headSha\":\"old\",\"createdAt\":\"2000-01-01T00:00:00Z\"},{\"databaseId\":42,\"headSha\":\"$(git rev-parse HEAD)\",\"createdAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}]" ;;
-  "run watch")
-    # watch-404: GitHub doesn't know the run yet, once.
-    if [ -e "$GH_STATE/watch-404" ]; then rm "$GH_STATE/watch-404"; exit 1; fi
-    [ "$3" = 42 ] || [ "$3" = 43 ] ;;
-  "run view")
-    if [ -e "$GH_STATE/view-404" ]; then rm "$GH_STATE/view-404"; exit 1; fi
-    sha=$(cat "$GH_STATE/run-sha" 2>/dev/null || git rev-parse v0.1.0-pre)
-    echo "{\"headSha\":\"$sha\",\"workflowName\":\"Build\",\"event\":\"workflow_dispatch\",\"status\":\"in_progress\",\"url\":\"https://x/runs/$3\",\"conclusion\":null,\"jobs\":[]}" ;;
-  "run download")
-    mkdir -p "$5/app-linux" && echo elf > "$5/app-linux/App-0.1.0.AppImage" ;;
-  *) echo "fake gh: unsupported: $*" >&2; exit 2 ;;
-esac
-"#;
 
 struct Env {
     _tmp: tempfile::TempDir,
     work: PathBuf,
     remote: PathBuf,
     gh: FakeGh,
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 const DEFAULT_YAML: &str = r#"
@@ -114,6 +66,7 @@ fn setup_with(yaml: &str) -> Env {
     git(&work, &["add", "."]);
     git(&work, &["commit", "-q", "-m", "dev"]);
     git(&work, &["push", "-q", "-u", "origin", "dev-0.1.0"]);
+    simplified(&work);
 
     Env { _tmp: tmp, work, remote, gh }
 }
@@ -159,10 +112,18 @@ fn full_cycle() {
     // CHANGELOG untouched by a plain pre-release.
     assert!(fs::read_to_string(env.work.join("CHANGELOG.md")).unwrap().contains("## [0.1.0] - WIP"));
 
-    // Re-cut updates instead of creating.
+    // Built as it is already: nothing to do, also after the notes say so.
+    let log = gh_log(&env).lines().count();
+    assert!(ok(&env, &["--yes"]).contains("Demo 0.1.0 is pre-released as it is"));
+    assert!(gh_log(&env).lines().skip(log).all(|l| l.starts_with("release view")));
+
+    // Re-cut on a new commit, an empty one will do: updates instead of creating.
+    git(&env.work, &["commit", "-q", "--allow-empty", "-m", "again"]);
+    git(&env.work, &["push", "-q"]);
     ok(&env, &["--yes"]);
     assert!(gh_log(&env).contains("release edit v0.1.0-pre --title"));
     assert!(gh_log(&env).contains("release upload v0.1.0-pre"));
+    simplified(&env.work);
 
     // --release refuses while the entry is open.
     fails(&env, &["--yes", "--release"]);
@@ -233,6 +194,72 @@ fn full_cycle() {
 
     // A second --next for the same version is refused.
     fails(&env, &["--yes", "--next", "--version", "0.1.1"]);
+}
+
+/// What does not apply to the version's state is skipped: exit 0, nothing changed.
+#[test]
+fn a_released_or_empty_version_is_skipped() {
+    let env = setup();
+    let state = |env: &Env| (git(&env.remote, &["for-each-ref"]), git(&env.work, &["rev-parse", "--abbrev-ref", "HEAD"]));
+
+    // Open: there is no next version to start.
+    let before = state(&env);
+    assert!(ok(&env, &["--yes", "--next"]).contains("0.1.0 is not released yet; nothing to do"));
+    assert_eq!(state(&env), before);
+
+    ok(&env, &["--yes", "--rc"]);
+    ok(&env, &["--yes", "--release"]);
+    let before = state(&env);
+    for args in [&["--yes"][..], &["--yes", "--rc"], &["--yes", "--release"]] {
+        let out = ok(&env, args);
+        assert!(out.contains("Demo 0.1.0 is released; nothing to do.") && !out.contains("Warning"), "{out}");
+    }
+    assert_eq!(state(&env), before);
+
+    // Work after the release, `--next` forgotten.
+    fs::write(env.work.join("late.txt"), "x").unwrap();
+    git(&env.work, &["add", "late.txt"]);
+    git(&env.work, &["commit", "-q", "-m", "late"]);
+    assert!(ok(&env, &["--yes"]).contains("Warning: 1 file(s) changed since v0.1.0"));
+    git(&env.work, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // Empty: --next ran, nothing is in the version yet.
+    ok(&env, &["--yes", "--next"]);
+    let before = state(&env);
+    assert_eq!(before.1, "dev-0.1.1");
+    for args in [&["--yes"][..], &["--yes", "--rc"], &["--yes", "--release"]] {
+        let out = ok(&env, args);
+        assert!(out.contains("Demo 0.1.1 has nothing to release") && !out.contains("Warning"), "{out}");
+    }
+    assert!(ok(&env, &["--yes", "--next"]).contains("0.1.1 is not released yet"));
+    // From the released branch: the next version is started already.
+    git(&env.work, &["checkout", "-q", "dev-0.1.0"]);
+    assert!(ok(&env, &["--yes", "--next"]).contains("0.1.1 is started already, on branch 'dev-0.1.1'"));
+    assert!(fails(&env, &["--yes", "--next", "--version", "0.1.1"]).contains("already exists"));
+    assert_eq!(state(&env), (before.0, "dev-0.1.0".to_string()));
+
+    // A commit without a CHANGELOG line is counted.
+    git(&env.work, &["checkout", "-q", "dev-0.1.1"]);
+    git(&env.work, &["commit", "-q", "--allow-empty", "-m", "nothing"]);
+    fs::write(env.work.join("TODO.md"), "x").unwrap();
+    git(&env.work, &["add", "TODO.md"]);
+    git(&env.work, &["commit", "-q", "-m", "a todo"]);
+    let out = ok(&env, &["--yes"]);
+    assert!(out.contains("Warning: 1 commit(s) since v0.1.0"), "{out}");
+}
+
+/// GitHub not answering is an error, never "not released"; a final tag
+/// without its GitHub release is an interrupted `--release`.
+#[test]
+fn an_unknown_or_unfinished_release_is_not_a_state_to_go_on_from() {
+    let env = setup();
+    git(&env.work, &["tag", "v0.1.0"]);
+    git(&env.work, &["push", "-q", "origin", "v0.1.0"]);
+    for args in [&["--yes"][..], &["--yes", "--rc"], &["--yes", "--next"]] {
+        assert!(fails(&env, args).contains("its release is not finished: run `release --release` again"));
+    }
+    fs::write(env.gh.state.join("no-login"), "").unwrap();
+    assert!(fails(&env, &["--yes"]).contains("cannot ask GitHub for the release v0.1.0: HTTP 401"));
 }
 
 #[test]
@@ -372,6 +399,117 @@ fn attach_finishes_the_pre_release_with_the_given_run() {
     }
 }
 
+/// A pre-release whose CI run did not end well counts as unfinished: `release`
+/// again goes on with that run instead of building anew, or skipping it.
+#[test]
+fn an_unfinished_ci_build_is_continued() {
+    let env = setup_with(DISPATCH_YAML);
+    fs::write(env.gh.state.join("run-ended"), "failure").unwrap();
+    assert!(fails(&env, &["--yes"]).contains("CI run 43 for v0.1.0-pre failed"));
+    let sha = git(&env.work, &["rev-parse", "HEAD"]);
+    let run = |id: u32, branch: &str| {
+        format!("{{\"databaseId\":{id},\"headSha\":\"{sha}\",\"headBranch\":\"{branch}\",\"createdAt\":\"2026-01-0{}T00:00:00Z\"}}", id % 10)
+    };
+    // Run 49 is newer, but was dispatched at a branch.
+    fs::write(env.gh.state.join("runs.json"), format!("[{},{}]", run(43, "v0.1.0-pre"), run(49, "dev-0.1.0"))).unwrap();
+
+    let seen = gh_log(&env).len();
+    ok(&env, &["--yes"]);
+    let log = gh_log(&env)[seen..].to_string();
+    assert!(log.contains("run rerun 43 --failed") && !log.contains("workflow run"), "{log}");
+    assert!(log.contains("release create v0.1.0-pre"), "{log}");
+    assert!(ok(&env, &["--yes"]).contains("pre-released as it is"));
+
+    // Published, but stopped before it was marked finished: collected again.
+    let body = env.gh.state.join("v0.1.0-pre.body");
+    fs::write(&body, "notes\n").unwrap();
+    let seen = gh_log(&env).len();
+    ok(&env, &["--yes"]);
+    let log = gh_log(&env)[seen..].to_string();
+    assert!(!log.contains("rerun") && !log.contains("workflow run") && log.contains("run download 43"), "{log}");
+    assert!(fs::read_to_string(&body).unwrap().contains(&format!("<!-- releaseit: built {sha} -->")));
+
+    // A cancelled run, or none at all: dispatched again.
+    for runs in [format!("[{}]", run(43, "v0.1.0-pre")), "[]".to_string()] {
+        fs::write(&body, "notes\n").unwrap();
+        fs::write(env.gh.state.join("runs.json"), &runs).unwrap();
+        if runs != "[]" {
+            fs::write(env.gh.state.join("run-ended"), "cancelled").unwrap();
+        }
+        let seen = gh_log(&env).len();
+        let out = release(&env, &["--yes"]);
+        let log = gh_log(&env)[seen..].to_string();
+        assert!(log.contains("workflow run build.yml --ref v0.1.0-pre"), "{log}");
+        assert_eq!(out.status.success(), runs == "[]");
+        let _ = fs::remove_file(env.gh.state.join("run-ended"));
+    }
+}
+
+/// What is built here only is built again.
+#[test]
+fn an_unfinished_local_build_is_cut_again() {
+    let env = setup();
+    fs::write(env.gh.state.join("fail-v0.1.0-pre"), "").unwrap();
+    fails(&env, &["--yes"]);
+    assert_eq!(git(&env.remote, &["tag"]), "v0.1.0-pre");
+    fs::remove_file(env.gh.state.join("fail-v0.1.0-pre")).unwrap();
+    assert!(ok(&env, &["--yes"]).contains("Done.  Pre-release v0.1.0-pre"));
+}
+
+/// `--release` stopped at each point is finished by running it again.
+#[test]
+fn an_interrupted_release_is_finished_by_running_it_again() {
+    let candidate = || {
+        let env = setup();
+        ok(&env, &["--yes", "--rc"]);
+        env
+    };
+    let released = |env: &Env| {
+        assert_eq!(git(&env.remote, &["tag"]), "v0.1.0");
+        assert_eq!(git(&env.remote, &["log", "--format=%s", "main"]), "Release v0.1.0\ninit");
+        assert_eq!(git(&env.remote, &["rev-parse", "v0.1.0^{commit}"]), git(&env.remote, &["rev-parse", "main"]));
+        assert_eq!(git(&env.work, &["rev-parse", "--abbrev-ref", "HEAD"]), "dev-0.1.0");
+        assert!(env.gh.state.join("v0.1.0.json").exists());
+        assert!(!fs::read_to_string(env.gh.state.join("v0.1.0.body")).unwrap().contains("releaseit:"));
+    };
+    // origin refuses pushes to refs matching `what`.
+    let refuse = |env: &Env, what: &str| {
+        let hook = env.remote.join("hooks/update");
+        fs::write(&hook, format!("#!/bin/sh\ncase \"$1\" in {what}) exit 1 ;; esac\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    // The push to main, then the push of the tag: back on the dev branch,
+    // with the stashed changes.
+    for what in ["refs/heads/main", "refs/tags/v0.1.0"] {
+        let env = candidate();
+        refuse(&env, what);
+        fs::write(env.work.join("README.md"), "dirty\n").unwrap();
+        fails(&env, &["--yes", "--release"]);
+        assert_eq!(git(&env.work, &["rev-parse", "--abbrev-ref", "HEAD"]), "dev-0.1.0");
+        assert_eq!(fs::read_to_string(env.work.join("README.md")).unwrap(), "dirty\n");
+        fs::remove_file(env.remote.join("hooks/update")).unwrap();
+        ok(&env, &["--yes", "--release"]);
+        released(&env);
+    }
+
+    // The GitHub release.
+    let env = candidate();
+    fs::write(env.gh.state.join("fail-edit"), "").unwrap();
+    fails(&env, &["--yes", "--release"]);
+    fs::remove_file(env.gh.state.join("fail-edit")).unwrap();
+    assert!(fails(&env, &["--yes"]).contains("its release is not finished"));
+    ok(&env, &["--yes", "--release"]);
+    released(&env);
+
+    // Only the -pre tag is left.
+    git(&env.work, &["push", "-q", "origin", "dev-0.1.0:refs/tags/v0.1.0-pre"]);
+    assert!(ok(&env, &["--yes", "--release"]).contains("finishing what an interrupted"));
+    released(&env);
+    assert!(ok(&env, &["--yes", "--release"]).contains("nothing to do"));
+}
+
 #[test]
 fn attach_refuses_a_run_of_another_commit_or_checkout() {
     let env = setup_with(DISPATCH_YAML);
@@ -451,6 +589,7 @@ build:
     fs::write(env.work.join(".gitignore"), "dist/\npost.log\n").unwrap();
     git(&env.work, &["add", ".gitignore"]);
     git(&env.work, &["commit", "-q", "-m", "ignore"]);
+    simplified(&env.work);
     git(&env.work, &["push", "-q"]);
     let runs = || fs::read_to_string(env.work.join("post.log")).unwrap_or_default().lines().count();
 
@@ -528,36 +667,32 @@ build:
     assert!(!installed.exists(), "--release builds nothing, so installs nothing");
 }
 
+/// GitHub starts no build by itself: a tag-push step is refused before the
+/// tag is pushed. An artifact without `as:` keeps its file name.
 #[test]
-fn installs_a_binary_ci_published() {
+fn builds_are_dispatched_only() {
+    let env = setup_with(
+        "name: Demo\nversion: { preset: cargo }\nchangelog: { wip_marker: WIP }\nbuild:\n  - { kind: github-tag-push, workflow: release.yml }\n",
+    );
+    assert!(fails(&env, &["--yes"]).contains("`kind: github-tag-push` is gone"));
+    assert!(git(&env.remote, &["tag", "-l"]).is_empty(), "no -pre tag pushed");
+
     let env = setup_with(
         r#"
 name: Demo
 version: { preset: cargo }
 changelog: { wip_marker: WIP }
-release:
-  install:
-    bin_dir: ../bin-out
-    binaries: [{ asset: demo-macos.tar.gz, path: demo/bin/demo }]
+release: { install: { bin_dir: ../bin-out, binaries: [{ asset: "App-*.AppImage" }] } }
 build:
-  - kind: github-tag-push
-    workflow: release.yml
+  - kind: github-dispatch
+    workflow: build.yml
+    artifacts: [{ artifact: app-linux, file: "*.AppImage" }]
 "#,
     );
-    // What the workflow would have published.
-    let files = env.gh.state.join("files");
-    fs::create_dir_all(files.join("demo/bin")).unwrap();
-    fs::write(files.join("demo/bin/demo"), "ci\n").unwrap();
-    let tar = Command::new("tar").current_dir(&files).args(["czf", "demo-macos.tar.gz", "demo"]).status().unwrap();
-    assert!(tar.success());
-    fs::write(
-        env.gh.state.join("v0.1.0-pre.json"),
-        r#"{"isPrerelease":true,"isDraft":false,"assets":[{"name":"demo-macos.tar.gz"},{"name":"demo-linux.tar.gz"}],"url":"https://x/v0.1.0-pre"}"#,
-    )
-    .unwrap();
     ok(&env, &["--yes"]);
-    assert!(gh_log(&env).contains("release download v0.1.0-pre --pattern demo-macos.tar.gz"));
-    assert_eq!(fs::read_to_string(env.work.join("../bin-out/demo")).unwrap(), "ci\n");
+    let log = gh_log(&env);
+    let create = log.lines().find(|l| l.starts_with("release create")).expect("created");
+    assert!(create.contains("/App-0.1.0.AppImage"), "{create}");
 }
 
 /// One product of a repository with several: `release -C products/p` on
@@ -595,6 +730,8 @@ build:
     git(&work, &["commit", "-q", "-m", "init"]);
     git(&work, &["push", "-q", "-u", "origin", "main"]);
 
+    simplified(&work);
+
     let run = |args: &[&str]| {
         let mut all = vec!["-C", "products/p"];
         all.extend_from_slice(args);
@@ -627,8 +764,11 @@ build:
     assert!(gh.log().contains("--latest=false"));
     assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
 
-    // --next bumps on main; no branch is cut.
+    // --next bumps on main; no branch is cut. The work on q is not simplified
+    // yet: the tag stays.
+    let tag = git(&work, &["rev-parse", "simplified"]);
     ok(&["--yes", "--next"]);
+    assert_eq!(git(&work, &["rev-parse", "simplified"]), tag);
     assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
     assert!(fs::read_to_string(p.join("Cargo.toml")).unwrap().contains("version = \"0.1.1\""));
     assert_eq!(git(&remote, &["log", "-1", "--format=%s", "main"]), "Bump P version to 0.1.1");
@@ -644,4 +784,73 @@ build:
     git(&work, &["commit", "-q", "-am", "fix"]);
     git(&work, &["push", "-q", "-u", "origin", "p/0.1.x"]);
     assert!(run(&["--yes", "--dry-run"]).status.success());
+}
+
+/// `--rc` wants the local tag `simplified` on HEAD, ReleaseIt's own commits
+/// aside; `--mark-simplified` puts it there, as `--next` does.
+#[test]
+fn a_candidate_wants_a_current_simplified_tag() {
+    let env = setup();
+    let at = |rev: &str| git(&env.work, &["rev-parse", rev]);
+    let state = || (git(&env.work, &["for-each-ref"]), git(&env.remote, &["for-each-ref"]), git(&env.work, &["status", "--short"]));
+    let refused = |why: &str| {
+        let before = state();
+        let err = fails(&env, &["--yes", "--rc"]);
+        assert!(err.contains(why) && err.contains("release --rc --mark-simplified"), "{err}");
+        assert_eq!(state(), before);
+    };
+
+    // Behind, missing, on another line of history. Unstaged changes stay.
+    git(&env.work, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    git(&env.work, &["push", "-q"]);
+    fs::write(env.work.join("README.md"), "dirty\n").unwrap();
+    refused("1 commit(s) since the tag 'simplified'");
+    git(&env.work, &["tag", "-d", "simplified"]);
+    refused("there is no local tag 'simplified'");
+    let other = git(&env.work, &["commit-tree", "-m", "squashed", "-p", "main", "HEAD^{tree}"]);
+    git(&env.work, &["tag", "simplified", &other]);
+    refused("is not in this branch's history");
+    git(&env.work, &["checkout", "-q", "README.md"]);
+
+    // A plain pre-release does not ask; the option goes with --rc only.
+    ok(&env, &["--yes"]);
+    assert_eq!(at("simplified"), other);
+    fails(&env, &["--yes", "--mark-simplified"]);
+
+    // The option moves the tag, past the date's commit; a dry run does not.
+    let out = ok(&env, &["--dry-run", "--rc", "--mark-simplified"]);
+    assert!(out.contains("[dry-run] git tag -f simplified HEAD"), "{out}");
+    assert_eq!(at("simplified"), other);
+    ok(&env, &["--yes", "--rc", "--mark-simplified"]);
+    assert_eq!(at("simplified"), at("HEAD"));
+    assert_eq!(git(&env.remote, &["tag"]), "v0.1.0-pre");
+
+    // Reopened and dated again: no work to simplify.
+    let tag = at("simplified");
+    ok(&env, &["--yes", "--reopen"]);
+    ok(&env, &["--yes", "--rc"]);
+    assert_eq!(at("simplified"), tag);
+
+    // --next: the start of the new version, on its branch.
+    ok(&env, &["--yes", "--release"]);
+    ok(&env, &["--yes", "--next"]);
+    assert_eq!(git(&env.work, &["rev-parse", "--abbrev-ref", "HEAD"]), "dev-0.1.1");
+    assert_eq!(at("simplified"), at("HEAD"));
+    assert_eq!(git(&env.remote, &["tag"]), "v0.1.0");
+}
+
+/// A candidate CI did not finish is gone on with under the same rule.
+#[test]
+fn going_on_with_a_candidate_wants_the_simplified_tag() {
+    let env = setup_with(DISPATCH_YAML);
+    fs::write(env.gh.state.join("fail-v0.1.0-pre"), "").unwrap();
+    fails(&env, &["--yes", "--rc"]);
+    fs::remove_file(env.gh.state.join("fail-v0.1.0-pre")).unwrap();
+    git(&env.work, &["tag", "-d", "simplified"]);
+    assert!(fails(&env, &["--yes", "--rc"]).contains("there is no local tag"));
+    let out = ok(&env, &["--yes", "--rc", "--mark-simplified"]);
+    assert!(out.contains("was begun but not finished"), "{out}");
+    assert_eq!(git(&env.work, &["rev-parse", "simplified"]), git(&env.work, &["rev-parse", "HEAD"]));
+    git(&env.work, &["tag", "-d", "simplified"]);
+    assert!(ok(&env, &["--yes", "--rc"]).contains("nothing to do"));
 }

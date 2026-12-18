@@ -1,9 +1,9 @@
 # Release configuration for ReleaseIt's `release` and `renew-certs` commands
 # (https://github.com/tinue/ReleaseIt).
 #
-# The cross-platform artifacts are built by .github/workflows/release.yml,
-# triggered by the "vX.Y.Z-pre" tag push; that workflow also publishes the
-# GitHub pre-release. The macOS job Developer-ID-signs + notarizes the
+# The cross-platform artifacts are built by .github/workflows/release.yml
+# (workflow_dispatch only), which `release` starts and whose artifacts it
+# publishes. The macOS job Developer-ID-signs + notarizes the
 # binaries and builds a notarized .pkg; it needs the APPLE_* repo secrets
 # described in .github/macos-signing.md.
 
@@ -28,12 +28,6 @@ checks:
   - cargo test
 
 release:
-  # Pushing the real tag doesn't trigger release.yml (only "-pre" tags do),
-  # but the squash commit's push to main would still fire ci.yml on code the
-  # pre-release build already exercised.
-  commit_trailer: |-
-    skip-ci: identical to the already-built pre-release
-    [skip ci]
   # The signed + notarized `sde` from CI's macOS tarball goes into
   # ~/.local/bin after `release` / `--rc` (the .pkg needs sudo to install).
   install:
@@ -41,8 +35,15 @@ release:
       - { asset: sharpdx-macos-arm64.tar.gz, path: sharpdx-macos-arm64/bin/sde }
 
 build:
-  - kind: github-tag-push
+  - kind: github-dispatch
     workflow: release.yml
+    artifacts: # without `as:` an asset keeps its file name
+      - { artifact: sharpdx-linux-x86_64.tar.gz, file: "*.tar.gz" }
+      - { artifact: sharpdx-linux-aarch64.tar.gz, file: "*.tar.gz" }
+      - { artifact: sharpdx-macos-arm64.tar.gz, file: "*.tar.gz" }
+      - { artifact: sharpdx-macos-pkg, file: "SharpDataExchange-*.pkg" }
+      - { artifact: sharpdx-windows-x86_64.zip, file: "*.zip" }
+      - { artifact: sharpdx-windows-aarch64.zip, file: "*.zip" }
 
 # Developer ID certificates the macOS CI job signs with; rotated yearly with
 # ReleaseIt's `renew-certs` (see .github/macos-signing.md).
