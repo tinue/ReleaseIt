@@ -110,7 +110,7 @@ pub(super) fn find_if_any(dir: &Path) -> Result<Option<PathBuf>> {
     if let Some(d) = up.iter().find(|d| d.join(FILE_NAME).is_file()) {
         return Ok(Some(if *d == up[0] { dir.join(FILE_NAME) } else { d.join(FILE_NAME) }));
     }
-    let project = up.iter().find(|d| d.join(crate::config::FILE_NAME).is_file());
+    let project = project_in(&up);
     let named = match project {
         Some(p) => Config::load(p)?.train.map(|t| (p, t)),
         None => None,
@@ -135,6 +135,11 @@ fn up_to_top(dir: &Path) -> Result<Vec<PathBuf>> {
         .and_then(|t| std::fs::canonicalize(t).ok())
         .unwrap_or_else(|| here.clone());
     Ok(here.ancestors().take_while(|d| d.starts_with(&top)).map(Path::to_path_buf).collect())
+}
+
+/// The nearest of the directories `up` with a release.yaml.
+fn project_in(up: &[PathBuf]) -> Option<&PathBuf> {
+    up.iter().find(|d| d.join(crate::config::FILE_NAME).is_file())
 }
 
 fn read(file: &Path) -> Result<TrainFile> {
@@ -169,8 +174,8 @@ pub struct Train {
     pub(super) picked: Vec<usize>,
     /// `--pin-only`, and `elsewhere`.
     pub(super) pin_only: Vec<usize>,
-    /// The file's `pin_only` members the train was not started in.
-    pub(super) elsewhere: Vec<usize>,
+    /// The picked of the file's `pin_only` members the train was not started in.
+    elsewhere: Vec<usize>,
     /// The file has `pin_only` members: where the train is started matters.
     pub(super) has_ends: bool,
 }
@@ -185,7 +190,7 @@ impl Train {
         let ends = expand(&ends, &members, &groups, file)?;
         let started_in = started_in(&members, here)?;
         let elsewhere: Vec<usize> =
-            order.iter().copied().filter(|&i| ends.contains(&members[i].name) && started_in != Some(i)).collect();
+            picked.iter().copied().filter(|&i| ends.contains(&members[i].name) && started_in != Some(i)).collect();
         let pin_only =
             (0..members.len()).filter(|i| elsewhere.contains(i) || names.contains(&members[*i].name)).collect();
         Ok(Train { file: file.to_path_buf(), order, picked, pin_only, elsewhere, has_ends: !ends.is_empty(), members })
@@ -195,7 +200,7 @@ impl Train {
     /// there, the train would release others and not that one.
     pub fn require_listed(&self, here: &Path) -> Result<()> {
         let up = up_to_top(here)?;
-        if let Some(p) = up.iter().find(|d| d.join(crate::config::FILE_NAME).is_file())
+        if let Some(p) = project_in(&up)
             && !self.members.iter().any(|m| m.root == *p)
         {
             bail!(
@@ -215,8 +220,7 @@ impl Train {
 
     /// Names the picked members that are left to a train started in them.
     pub(super) fn print_elsewhere(&self, what: &str) {
-        let names: Vec<&str> =
-            self.elsewhere.iter().filter(|i| self.picked.contains(i)).map(|&i| self.members[i].name.as_str()).collect();
+        let names: Vec<&str> = self.elsewhere.iter().map(|&i| self.members[i].name.as_str()).collect();
         if !names.is_empty() {
             println!("{what} only by a train started in its directory (or with -C): {}", names.join(", "));
         }
