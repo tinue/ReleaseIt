@@ -67,7 +67,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     } else {
         squash_merge_and_tag(ctx, &branch, pre_assets)?;
     }
-    retarget_and_verify(ctx, pre_assets, pre.built_commit().as_deref())
+    retarget_and_verify(ctx, &pre)
 }
 
 /// Origin's -pre tag, which may have moved.
@@ -188,9 +188,9 @@ fn remove_pre_tag(ctx: &Ctx) {
     ctx.run_lenient("git", &["tag", "-d", &ctx.pre_tag]);
 }
 
-/// `built`: the commit the pre-release was built from.
-fn retarget_and_verify(ctx: &Ctx, pre_assets: usize, built: Option<&str>) -> Result<()> {
-    let notes_file = gh::notes_built(ctx, built)?;
+fn retarget_and_verify(ctx: &Ctx, pre: &gh::Release) -> Result<()> {
+    let pre_assets = pre.assets.len();
+    let notes_file = gh::notes_built(ctx, pre.built_commit().as_deref())?;
     let title = ctx.cfg.title(&ctx.version);
     println!("Retargeting {}'s GitHub release onto {} in place (no re-upload)…", ctx.pre_tag, ctx.tag);
     ctx.run(

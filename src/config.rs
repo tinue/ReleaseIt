@@ -503,28 +503,16 @@ fn default_locale() -> String {
 
 impl PinCfg {
     pub fn validate(&self) -> Result<()> {
-        let re = regex::Regex::new(&self.read.regex)
-            .with_context(|| format!("pins: {}: read.regex is not a regular expression", self.name))?;
-        if re.captures_len() < 2 {
-            anyhow::bail!("pins: {}: read.regex needs a capture group for the tag", self.name);
-        }
+        self.check_regex("regex", &self.read.regex, "the tag")?;
         if let Some(c) = &self.read.commit {
-            let re = regex::Regex::new(c)
-                .with_context(|| format!("pins: {}: read.commit is not a regular expression", self.name))?;
-            if re.captures_len() < 2 {
-                anyhow::bail!("pins: {}: read.commit needs a capture group for the commit", self.name);
-            }
+            self.check_regex("commit", c, "the commit")?;
         } else if self.read.commit_file.is_some() {
             anyhow::bail!("pins: {}: read.commit_file without read.commit", self.name);
         } else if self.by == PinBy::Build {
             anyhow::bail!("pins: {}: `by: build` needs read.commit", self.name);
         }
         if let Some(a) = &self.read.assets {
-            let re = regex::Regex::new(a)
-                .with_context(|| format!("pins: {}: read.assets is not a regular expression", self.name))?;
-            if re.captures_len() < 2 {
-                anyhow::bail!("pins: {}: read.assets needs a capture group for the SHA-256", self.name);
-            }
+            self.check_regex("assets", a, "the SHA-256")?;
             if self.by != PinBy::Build {
                 anyhow::bail!("pins: {}: read.assets needs `by: build`", self.name);
             }
@@ -533,6 +521,16 @@ impl PinCfg {
         }
         if self.files.is_empty() {
             anyhow::bail!("pins: {}: files lists nothing for the re-pin to commit", self.name);
+        }
+        Ok(())
+    }
+
+    /// `read.<key>` is a regular expression whose capture group 1 gives `what`.
+    fn check_regex(&self, key: &str, regex: &str, what: &str) -> Result<()> {
+        let re = regex::Regex::new(regex)
+            .with_context(|| format!("pins: {}: read.{key} is not a regular expression", self.name))?;
+        if re.captures_len() < 2 {
+            anyhow::bail!("pins: {}: read.{key} needs a capture group for {what}", self.name);
         }
         Ok(())
     }

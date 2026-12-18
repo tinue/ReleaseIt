@@ -16,13 +16,17 @@ use crate::{gh, git, sh};
 use crate::ui::Ui;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The text of one of the files `pin` is written in: `file`, default `read.file`.
+fn read(root: &Path, pin: &PinCfg, file: Option<&PathBuf>) -> Result<String> {
+    let path = root.join(file.unwrap_or(&pin.read.file));
+    std::fs::read_to_string(&path).with_context(|| format!("pin {}: cannot read {}", pin.name, path.display()))
+}
 
 /// The tag `pin` currently names, read from its file.
 pub fn pinned(root: &Path, pin: &PinCfg) -> Result<String> {
-    let path = root.join(&pin.read.file);
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("pin {}: cannot read {}", pin.name, path.display()))?;
+    let text = read(root, pin, None)?;
     let re = regex::Regex::new(&pin.read.regex)?;
     let caps = re.captures(&text).with_context(|| {
         format!(
@@ -53,10 +57,7 @@ pub fn pinned_commit(root: &Path, pin: &PinCfg) -> Result<Option<String>> {
     let Some(regex) = &pin.read.commit else {
         return Ok(None);
     };
-    let file = pin.read.commit_file.as_ref().unwrap_or(&pin.read.file);
-    let path = root.join(file);
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("pin {}: cannot read {}", pin.name, path.display()))?;
+    let text = read(root, pin, pin.read.commit_file.as_ref())?;
     let re = regex::Regex::new(regex)?;
     Ok(re
         .captures(&text)
@@ -69,9 +70,7 @@ fn pinned_assets(root: &Path, pin: &PinCfg) -> Result<Option<Vec<String>>> {
     let Some(regex) = &pin.read.assets else {
         return Ok(None);
     };
-    let path = root.join(pin.read.assets_file.as_ref().unwrap_or(&pin.read.file));
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("pin {}: cannot read {}", pin.name, path.display()))?;
+    let text = read(root, pin, pin.read.assets_file.as_ref())?;
     let re = regex::Regex::new(regex)?;
     Ok(Some(re.captures_iter(&text).filter_map(|c| c.get(1)).map(|m| m.as_str().to_string()).collect()))
 }
@@ -111,28 +110,25 @@ pub fn stands(root: &Path, pin: &PinCfg) -> Result<Stands> {
 }
 
 fn stands_by_build(root: &Path, pin: &PinCfg, label: String) -> Result<Stands> {
-    let gone = |label: String| Stands { tag: label.clone(), label, ..Stands::default() };
-    let fin = final_tag(&label).to_string();
+    let gone = Stands { tag: label.clone(), label: label.clone(), ..Stands::default() };
+    let fin = final_tag(&label);
     // By the releases, not the tags: a promotion that was interrupted has
     // pushed the final tag, and its release is still the pre-release.
-    let mut found = None;
-    for tag in [fin.clone(), pre_tag(&fin)] {
-        if let Some(r) = release_of(pin, &tag)? {
-            found = Some((tag, r));
-            break;
-        }
-    }
-    let Some((tag, release)) = found else {
-        return Ok(gone(label));
+    let (tag, release) = if let Some(r) = release_of(pin, fin)? {
+        (fin.to_string(), r)
+    } else if let Some(r) = release_of(pin, &pre_tag(fin))? {
+        (pre_tag(fin), r)
+    } else {
+        return Ok(gone);
     };
     let Some(commit) = tag_commit(pin, &tag)? else {
-        return Ok(gone(label));
+        return Ok(gone);
     };
-    let is = |c: &str, have: &str| c.eq_ignore_ascii_case(have);
     let same_commit = pinned_commit(root, pin)?.is_some_and(|have| {
         // A -pre tag that moved on is another build, whatever its release
         // still says; a released one was built before its tag was made.
-        is(&commit, &have) || (!is_pre(&tag) && release.built_commit().is_some_and(|b| is(&b, &have)))
+        commit.eq_ignore_ascii_case(&have)
+            || (!is_pre(&tag) && release.built_commit().is_some_and(|b| b.eq_ignore_ascii_case(&have)))
     });
     let same_assets = pinned_assets(root, pin)?.is_none_or(|l| !l.is_empty() && l.iter().all(|d| release.has_digest(d)));
     let current = label == fin && same_commit && same_assets;
@@ -184,7 +180,7 @@ pub fn pre_tag(tag: &str) -> String {
 }
 
 /// The final tag of `tag`, final or `-pre`.
-fn final_tag(tag: &str) -> &str {
+pub fn final_tag(tag: &str) -> &str {
     tag.strip_suffix("-pre").unwrap_or(tag)
 }
 
@@ -196,8 +192,7 @@ pub fn is_pre(tag: &str) -> bool {
 /// another product's tag or one that is no version.
 pub fn version_of(tag: &str, prefix: &str) -> Option<Vec<u64>> {
     let v = tag.strip_prefix(prefix)?.strip_prefix('v')?;
-    let v = v.strip_suffix("-pre").unwrap_or(v);
-    v.split('.').map(|n| n.parse().ok()).collect()
+    final_tag(v).split('.').map(|n| n.parse().ok()).collect()
 }
 
 /// The newest version among `tags`, those of other products left out.
@@ -451,8 +446,11 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
     }
     let commit = tag_commit(pin, &tag)?
         .with_context(|| format!("pin {}: {} has no tag {tag}", pin.name, pin.remote()))?;
+    let label = label_for(pin, &tag);
     let is_current = || match pin.by {
         PinBy::Tag => current_at(root, pin, &tag, &commit),
+        // Another label is another version: no need to ask for its release.
+        PinBy::Build if pinned(root, pin)? != label => Ok(false),
         PinBy::Build => stands(root, pin).map(|s| s.current && s.tag == tag),
     };
     if pin.by == PinBy::Build {
@@ -482,7 +480,6 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
         );
     }
     let cmd = update_command(pin, &tag).replace("{commit}", &commit);
-    let label = label_for(pin, &tag);
     let subject = crate::state::pin_subject(&pin.name, &tag);
     if ui.dry_run {
         println!("[dry-run] {cmd}");

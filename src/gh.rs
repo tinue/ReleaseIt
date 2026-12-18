@@ -34,8 +34,8 @@ impl Release {
 
     /// Whether an asset has this SHA-256.
     pub fn has_digest(&self, sha256: &str) -> bool {
-        let digests = self.assets.iter().filter_map(|a| a.digest.as_deref()?.strip_prefix("sha256:"));
-        digests.into_iter().any(|d| d.eq_ignore_ascii_case(sha256))
+        let mut digests = self.assets.iter().filter_map(|a| a.digest.as_deref()?.strip_prefix("sha256:"));
+        digests.any(|d| d.eq_ignore_ascii_case(sha256))
     }
 
     /// The commit this release was built from, recorded when its pre-release

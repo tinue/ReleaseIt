@@ -1038,15 +1038,20 @@ fn local_check_and_strict_and_the_trains_pre_flight() {
     assert!(err.contains("down: 'dev-0.1.0' is 1 commit(s) behind 'origin/dev-0.1.0'"), "{err}");
 }
 
+/// Change the `release.yaml` of the project at `dir`, and push it.
+fn change_yaml(dir: &Path, subject: &str, change: impl Fn(&str) -> String) {
+    let file = dir.join("release.yaml");
+    fs::write(&file, change(&fs::read_to_string(&file).unwrap())).unwrap();
+    git(dir, &["commit", "-q", "-am", subject]);
+    git(dir, &["push", "-q"]);
+    simplified(dir);
+}
+
 /// `two_projects` whose pin also records the commit (`read.commit`), with a
 /// train file listing both.
 fn pre_train(w: &World) -> (PathBuf, PathBuf) {
     let (up, down) = two_projects(w);
-    let yaml = by_commit(&fs::read_to_string(down.join("release.yaml")).unwrap());
-    fs::write(down.join("release.yaml"), yaml).unwrap();
-    git(&down, &["commit", "-q", "-am", "pin by commit"]);
-    git(&down, &["push", "-q"]);
-    simplified(&down);
+    change_yaml(&down, "pin by commit", by_commit);
     let train = "members:\n  - { name: up, path: up }\n  - { name: down, path: down }\n";
     fs::write(w.path("release-train.yaml"), train).unwrap();
     (up, down)
@@ -1259,13 +1264,11 @@ fn asset(w: &World, sha256: &str) {
 
 /// Change the project at `dir` to pins `by: build`.
 fn to_builds(dir: &Path) {
-    let yaml = fs::read_to_string(dir.join("release.yaml")).unwrap().replace(", commit: '(?m)^commit=(\\S+)'", "");
-    let new = by_build(&yaml);
-    assert!(new.contains("by: build") && new.contains("assets:") && new.contains("{from}"), "{new}");
-    fs::write(dir.join("release.yaml"), new).unwrap();
-    git(dir, &["commit", "-q", "-am", "pin by build"]);
-    git(dir, &["push", "-q"]);
-    simplified(dir);
+    change_yaml(dir, "pin by build", |yaml| {
+        let new = by_build(yaml);
+        assert!(new.contains("by: build") && new.contains("assets:") && new.contains("{from}"), "{new}");
+        new
+    });
 }
 
 fn build_train(w: &World) -> (PathBuf, PathBuf) {
@@ -1275,10 +1278,8 @@ fn build_train(w: &World) -> (PathBuf, PathBuf) {
     (up, down)
 }
 
-fn add_commit(dir: &Path, file: &str) {
-    fs::write(dir.join(file), file).unwrap();
-    git(dir, &["add", "."]);
-    git(dir, &["commit", "-q", "-m", file]);
+fn push_commit(dir: &Path, file: &str) {
+    commit(dir, file);
     git(dir, &["push", "-q"]);
     simplified(dir);
 }
@@ -1342,7 +1343,7 @@ fn a_pin_by_build_to_a_re_cut_candidate_is_re_pinned() {
         let w = World::new();
         let (up, down) = build_train(&w);
         w.train_ok(&down, &["--yes", "train", "--rc"]);
-        add_commit(&up, "more.txt");
+        push_commit(&up, "more.txt");
         w.ok(&up, &["--yes", "--rc"]);
         assert!(w.ok(&down, &["pins"]).contains("PRE MOVED"));
         if released {

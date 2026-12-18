@@ -3,7 +3,7 @@
 //! train from starting. No git and no GitHub here.
 
 use super::facts::{Facts, Pin, Version};
-use crate::pins::{is_pre, pre_tag, supersedes};
+use crate::pins::{final_tag, is_pre, supersedes};
 use crate::simplified;
 use crate::state::{Phase, Pre};
 
@@ -83,10 +83,9 @@ pub struct Selection<'a> {
 /// What a member offers its downstreams in this train.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Offer {
-    /// A tag this train makes, or moves.
-    New(String),
-    /// The release this train makes of its candidate, as that was built.
-    Promoted(String),
+    /// A tag this train makes, or moves. Not `built`: the release of its
+    /// candidate, as that was built.
+    New { tag: String, built: bool },
     /// A tag that is there already.
     There(String),
     /// It needs a new version first: whatever that will be is new.
@@ -135,8 +134,8 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
                 stopped.push(format!("pin {} is on {}: {why}", pin.name, pin.tag));
             }
             Offer::Nothing(_) => {}
-            Offer::Promoted(t) if names_build_of(pin, t) => {}
-            Offer::New(_) | Offer::Promoted(_) | Offer::NextVersion => news.push((k, &offers[up])),
+            Offer::New { tag, built: false } if names_build_of(pin, tag) => {}
+            Offer::New { .. } | Offer::NextVersion => news.push((k, &offers[up])),
             Offer::There(t) if newer(pin, t) => news.push((k, &offers[up])),
             Offer::There(_) => {}
         }
@@ -144,7 +143,7 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
     let repins: Vec<(usize, String)> = news
         .iter()
         .filter_map(|(k, o)| match o {
-            Offer::New(t) | Offer::Promoted(t) | Offer::There(t) => Some((*k, t.clone())),
+            Offer::New { tag: t, .. } | Offer::There(t) => Some((*k, t.clone())),
             _ => None,
         })
         .collect();
@@ -152,7 +151,7 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
     if !sel.picked.contains(&i) {
         plan.skipped.push((i, "left out".into()));
         for (k, o) in &news {
-            if let (Offer::New(t) | Offer::Promoted(t), Some(up)) = (o, m.pins[*k].up) {
+            if let (Offer::New { tag: t, .. }, Some(up)) = (o, m.pins[*k].up) {
                 let below = downstreams(facts, sel, i);
                 plan.warnings.push(format!(
                     "{name} is left out and does not get {} {}{}",
@@ -199,7 +198,7 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
                 i,
                 format!("the release of {} was interrupted; finish it first:  release -C {} --release", v.version, m.dir),
             ));
-            return Offer::New(v.tag.clone());
+            return Offer::New { tag: v.tag.clone(), built: true };
         }
         Phase::Released | Phase::Empty => return no_version(facts, i, v, &news, plan),
         Phase::Open => match mode {
@@ -249,13 +248,13 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
     check_by_commit(i, m, &repins, plan);
     let pins = if action == Action::FinishRelease { vec![] } else { repins };
     plan.steps.push(Step { member: i, pins, action, tag: Some(tag.clone()) });
-    if builds { Offer::New(tag) } else { Offer::Promoted(tag) }
+    Offer::New { tag, built: builds }
 }
 
 /// Whether `pin` names the candidate that becomes the release `tag`: nothing
 /// changes for it then.
 fn names_build_of(pin: &Pin, tag: &str) -> bool {
-    pin.by_build && pin.current && (pin.tag == tag || pin.tag == pre_tag(tag))
+    pin.by_build && pin.current && final_tag(&pin.tag) == tag
 }
 
 /// What a member that does nothing in this train offers: its newest release,
@@ -289,9 +288,9 @@ fn no_version(facts: &[Facts], i: usize, v: &Version, news: &[(usize, &Offer)], 
         let pin = &m.pins[*k];
         let up = pin.up.map_or(pin.name.as_str(), |u| facts[u].name.as_str());
         match offer {
-            Offer::New(t) | Offer::Promoted(t) | Offer::There(t) => {
+            Offer::New { tag: t, .. } | Offer::There(t) => {
                 let n = number(t, &pin.prefix);
-                let is = if !matches!(offer, Offer::There(_)) { "in this train" } else { "newer than its pin" };
+                let is = if matches!(offer, Offer::There(_)) { "newer than its pin" } else { "in this train" };
                 why.push(format!("{up} {n} is {is}"));
                 notes.push(format!("{up} {n}"));
             }
@@ -421,7 +420,7 @@ fn downstreams(facts: &[Facts], sel: &Selection, i: usize) -> Vec<String> {
 pub(super) fn number<'a>(tag: &'a str, prefix: &str) -> &'a str {
     let t = tag.strip_prefix(prefix).unwrap_or(tag);
     let t = t.strip_prefix('v').unwrap_or(t);
-    t.strip_suffix("-pre").unwrap_or(t)
+    final_tag(t)
 }
 
 #[cfg(test)]
