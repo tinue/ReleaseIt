@@ -118,7 +118,7 @@ fn carry_out(m: &Member, s: &Step, ui: &Ui, mark: bool) -> Result<()> {
 fn tell(m: &Member, s: &Step) {
     println!("\n{}: not changed by the train; by hand, in {}:", m.name, m.root.display());
     for (k, t) in &s.pins {
-        println!("  {}", m.pins[*k].update.replace("{tag}", t));
+        println!("  {}", crate::pins::update_command(&m.pins[*k], t));
     }
 }
 

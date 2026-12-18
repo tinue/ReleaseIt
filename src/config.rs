@@ -73,11 +73,15 @@ pub struct PinCfg {
     /// The upstream's git URL for its tags' commits (default
     /// `https://github.com/<repo>.git`).
     pub remote: Option<String>,
+    /// What the pin names.
+    #[serde(default)]
+    pub by: PinBy,
     /// Where the pinned tag is written.
     pub read: PinRead,
     /// Shell command that re-pins to `{tag}` (commit `{commit}`, in the
-    /// upstream's own object format) and verifies the result, run from the
-    /// project root. Exits non-zero on any mismatch.
+    /// upstream's own object format; its release is under the tag `{from}`
+    /// now) and verifies the result, run from the project root. Exits
+    /// non-zero on any mismatch.
     pub update: String,
     /// The files and directories `update` may change; committed as
     /// "Pin <name> to <tag>".
@@ -87,6 +91,19 @@ pub struct PinCfg {
     /// path), instead of the pinned release. It writes only git-ignored
     /// files: the pin itself is never changed.
     pub local: Option<String>,
+}
+
+/// What a pin names.
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PinBy {
+    /// A tag: its release is another pin than its pre-release.
+    #[default]
+    Tag,
+    /// A build: the commit it was made from and, if it uses any, its assets'
+    /// SHA-256. The tag is a label, the final one from the start. The release
+    /// of a pre-release is the same build: the pin stays as it is.
+    Build,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -100,6 +117,10 @@ pub struct PinRead {
     /// current or not. In `commit_file`, default `file`.
     pub commit: Option<String>,
     pub commit_file: Option<PathBuf>,
+    /// `by: build`: capture group 1 of every match is the SHA-256 of an asset
+    /// the pin uses. In `assets_file`, default `file`.
+    pub assets: Option<String>,
+    pub assets_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -482,22 +503,34 @@ fn default_locale() -> String {
 
 impl PinCfg {
     pub fn validate(&self) -> Result<()> {
-        let re = regex::Regex::new(&self.read.regex)
-            .with_context(|| format!("pins: {}: read.regex is not a regular expression", self.name))?;
-        if re.captures_len() < 2 {
-            anyhow::bail!("pins: {}: read.regex needs a capture group for the tag", self.name);
-        }
+        self.check_regex("regex", &self.read.regex, "the tag")?;
         if let Some(c) = &self.read.commit {
-            let re = regex::Regex::new(c)
-                .with_context(|| format!("pins: {}: read.commit is not a regular expression", self.name))?;
-            if re.captures_len() < 2 {
-                anyhow::bail!("pins: {}: read.commit needs a capture group for the commit", self.name);
-            }
+            self.check_regex("commit", c, "the commit")?;
         } else if self.read.commit_file.is_some() {
             anyhow::bail!("pins: {}: read.commit_file without read.commit", self.name);
+        } else if self.by == PinBy::Build {
+            anyhow::bail!("pins: {}: `by: build` needs read.commit", self.name);
+        }
+        if let Some(a) = &self.read.assets {
+            self.check_regex("assets", a, "the SHA-256")?;
+            if self.by != PinBy::Build {
+                anyhow::bail!("pins: {}: read.assets needs `by: build`", self.name);
+            }
+        } else if self.read.assets_file.is_some() {
+            anyhow::bail!("pins: {}: read.assets_file without read.assets", self.name);
         }
         if self.files.is_empty() {
             anyhow::bail!("pins: {}: files lists nothing for the re-pin to commit", self.name);
+        }
+        Ok(())
+    }
+
+    /// `read.<key>` is a regular expression whose capture group 1 gives `what`.
+    fn check_regex(&self, key: &str, regex: &str, what: &str) -> Result<()> {
+        let re = regex::Regex::new(regex)
+            .with_context(|| format!("pins: {}: read.{key} is not a regular expression", self.name))?;
+        if re.captures_len() < 2 {
+            anyhow::bail!("pins: {}: read.{key} needs a capture group for {what}", self.name);
         }
         Ok(())
     }
@@ -617,6 +650,25 @@ build:
         .unwrap();
         assert_eq!(cfg.build.len(), 2);
         assert_eq!(cfg.xcode_dmg().unwrap().notary_profile, "notarytool");
+    }
+
+    #[test]
+    fn a_pin_by_build_needs_its_commit() {
+        let parse = |by: &str, read: &str| {
+            Config::parse(&format!(
+                "name: X\nversion: {{ preset: cargo }}\npins:\n  - {{ name: up, repo: me/up, {by} read: {{ file: f, regex: '(a)'{read} }}, update: u, files: [f] }}\n"
+            ))
+        };
+        assert!(parse("", "").unwrap().pins[0].by == PinBy::Tag);
+        assert!(parse("by: build,", ", commit: '(c)', assets: '(d)', assets_file: g").unwrap().pins[0].by == PinBy::Build);
+        for (by, read, says) in [
+            ("by: build,", "", "needs read.commit"),
+            ("by: build,", ", commit: '(c)', assets: d", "needs a capture group for the SHA-256"),
+            ("by: build,", ", commit: '(c)', assets_file: g", "read.assets_file without read.assets"),
+            ("", ", commit: '(c)', assets: '(d)'", "read.assets needs `by: build`"),
+        ] {
+            assert!(parse(by, read).unwrap_err().to_string().contains(says), "{says}");
+        }
     }
 
     #[test]

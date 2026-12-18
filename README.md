@@ -396,9 +396,45 @@ e.g. `commit: 'Calc-U-Asm\?tag=[^#]+#([0-9a-f]+)'` with `commit_file: Cargo.lock
 A `-pre` tag moves whenever its pre-release is re-cut; with the commit,
 ReleaseIt knows whether the pin still names the build the tag names now.
 
+**Pinning the build.** A pin names a tag, and a release has another tag than its
+pre-release (with dev branches also another commit), so each promotion changes
+the pin and what is built on it. With `by: build` the pin names what was built
+instead, and stays right when that is released:
+
+```yaml
+pins:
+  - name: cuasm
+    repo: tinue/Calc-U-Asm
+    by: build                         # default: tag
+    read:
+      file: install.sh
+      regex: '(?m)^CUASM_RELEASE=(\S+)'         # the version's final tag, only a label
+      commit: '(?m)^CUASM_COMMIT=(\S+)'         # required
+      assets: '(?m)^CUASM_\w*SHA256\w*=(\S+)'   # every match: the SHA-256 of an asset it uses
+    update: tools/pin-cuasm.sh {tag} {commit} {from}
+    files: [install.sh]
+```
+
+- `{tag}` is the final tag (`v1.2.0`), also when `v1.2.0-pre` is pinned. The
+  pin writes it down and never fetches by it. `{from}` is the tag the release has
+  right now, for reading its assets; `{commit}` is that tag's commit.
+- Fetch an asset by its ID (the number at the end of `apiUrl` in
+  `gh release view --json assets`), which the promotion keeps:
+  `https://api.github.com/repos/<repo>/releases/assets/<id>` with the header
+  `Accept: application/octet-stream`. Check its SHA-256.
+- The pin is current when its version's release (the pre-release, until there is
+  one) was built from `commit` and has every asset in `assets`. Leave `assets`
+  (and `assets_file`, default `file`) out if the project uses only the source.
+- **Keep the upstream's dev branches.** The pinned commit is on one of them, not on
+  main, and nothing else keeps it once the `-pre` tag is gone.
+
+ReleaseIt records the commit a release was built from in its notes, invisibly.
+For a release without it (made before ReleaseIt 0.9.0) its tag's commit counts.
+
 - **`release pins`** lists each pin with the upstream's newest release and
   pre-release, flagged `PRE` (pinned to a `-pre`), `MOVED` (that `-pre` was
-  re-cut since: the pinned commit is not its tag's any more), `GONE` (no such
+  re-cut since: the pinned commit is not its tag's any more; `by: build`: the
+  release is another build than the pinned one), `GONE` (no such
   tag on the remote) or `STALE` (a newer release exists).
 - **`release pin NAME [TAG]`** runs `update` with `{tag}` and `{commit}` (the
   tag's commit on `remote`, 40 or 64 hex digits for a SHA-256 repository).
@@ -411,7 +447,7 @@ ReleaseIt knows whether the pin still names the build the tag names now.
   runs again, and when it changes nothing, nothing is committed.
 - **Guards:** `--rc` and `--release` refuse while a pin names a `-pre` tag (it
   moves while re-cut and is deleted at promotion) or a tag the remote does not
-  have; a plain `release` warns. Only `release train --rc` may make a candidate
+  have, or `by: build` another build than the released one; a plain `release` warns. Only `release train --rc` may make a candidate
   on its upstreams' candidates. `release pin` warns when it pins a `-pre` and
   the pin has no `read.commit`.
 
@@ -450,14 +486,16 @@ upstreams first:
 |---|---|
 | `release train` | pre-releases; each pin to a member goes to its `-pre`, at the commit the tag names now |
 | `release train --rc` | release candidates, pinned the same way |
-| `release train --release` | the candidates released: re-pinned to the upstreams' releases, built again if that changed them, promoted |
+| `release train --release` | the candidates released: pins by tag go to the upstreams' releases, which builds the candidate again; then promoted |
 | `release train --next` | the next version of those that are released |
 | `release train --local` | built from their checkouts |
 | `release train status` | how the train and each member stand ([below](#how-it-stands-release-status)) |
 
-A downstream of a member in the train is therefore built twice, as the candidate
-and on the final pins: no release ever names a `-pre`, and what is released is
-what was built.
+A downstream that pins a member in the train by tag is therefore built twice, as
+the candidate and on the final pins. One that pins it `by: build` is built once:
+its candidate names the upstream's candidate, which is what gets released. It is
+built again only if the upstream was, after that. Either way no release ever
+names a `-pre`, and what is released is what was built.
 
 `--from M` starts at a member, `--only M…` and `--skip M…` choose some,
 `--pin-only M…` re-pins members (commit, push) and releases none of them. All

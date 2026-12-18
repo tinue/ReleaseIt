@@ -3,7 +3,7 @@
 
 use super::file::{Member, upstream_of};
 use crate::changelog;
-use crate::config::{Branching, Config, PinCfg};
+use crate::config::{Branching, Config, PinBy, PinCfg};
 use crate::git::{self, Checkout, Strictness};
 use crate::pins;
 use crate::simplified;
@@ -19,8 +19,10 @@ pub struct Pin {
     pub up: Option<usize>,
     pub repo: String,
     pub prefix: String,
-    /// The tag it names.
+    /// The tag it names; `by: build`: the release it stands for now.
     pub tag: String,
+    /// It names the build, which a promotion does not change.
+    pub by_build: bool,
     /// The tag exists, and the pin names the commit the tag names now.
     pub current: bool,
     pub exists: bool,
@@ -139,23 +141,20 @@ fn of(members: &[Member], m: &Member, git: &Checkout) -> Result<Facts> {
 
 /// `last`: the member's last release.
 fn pin(members: &[Member], m: &Member, p: &PinCfg, last: Option<&str>) -> Result<Pin> {
-    let tag = pins::pinned(&m.root, p)?;
-    let commit = pins::tag_commit(p, &tag)?;
-    let was = last.and_then(|l| pins::pinned_at(&m.root, p, l)).filter(|w| *w != tag);
+    let s = pins::stands(&m.root, p)?;
+    let was = last.and_then(|l| pins::pinned_at(&m.root, p, l)).filter(|w| *w != s.label);
     Ok(Pin {
         name: p.name.clone(),
         up: upstream_of(members, p),
         repo: p.repo.clone(),
         prefix: p.tag_prefix.clone(),
-        current: match &commit {
-            Some(c) => pins::current_at(&m.root, p, &tag, c)?,
-            None => false,
-        },
-        exists: commit.is_some(),
-        moved: pins::moved(&m.root, p, &tag, commit.as_deref())?,
+        by_build: p.by == PinBy::Build,
+        current: s.current,
+        exists: s.exists,
+        moved: s.moved,
         by_commit: p.read.commit.is_some(),
         was,
-        tag,
+        tag: s.tag,
     })
 }
 

@@ -4,19 +4,29 @@
 //! refuse a release candidate or a release while a pin is a pre-release or
 //! names a tag that is gone: a `-pre` tag moves while it is re-cut and is
 //! deleted when its release is promoted, so a release pinned to one breaks.
+//!
+//! A pin `by: build` names the build instead: the commit it was made from and
+//! its assets' SHA-256, with the final tag as a label from the start. The
+//! promotion changes neither, so a candidate pinned to a candidate is right as
+//! it is once that is released. `stands` says which release such a pin names
+//! now; everything else goes by that.
 
-use crate::config::PinCfg;
-use crate::{git, sh};
+use crate::config::{PinBy, PinCfg};
+use crate::{gh, git, sh};
 use crate::ui::Ui;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The text of one of the files `pin` is written in: `file`, default `read.file`.
+fn read(root: &Path, pin: &PinCfg, file: Option<&PathBuf>) -> Result<String> {
+    let path = root.join(file.unwrap_or(&pin.read.file));
+    std::fs::read_to_string(&path).with_context(|| format!("pin {}: cannot read {}", pin.name, path.display()))
+}
 
 /// The tag `pin` currently names, read from its file.
 pub fn pinned(root: &Path, pin: &PinCfg) -> Result<String> {
-    let path = root.join(&pin.read.file);
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("pin {}: cannot read {}", pin.name, path.display()))?;
+    let text = read(root, pin, None)?;
     let re = regex::Regex::new(&pin.read.regex)?;
     let caps = re.captures(&text).with_context(|| {
         format!(
@@ -47,10 +57,7 @@ pub fn pinned_commit(root: &Path, pin: &PinCfg) -> Result<Option<String>> {
     let Some(regex) = &pin.read.commit else {
         return Ok(None);
     };
-    let file = pin.read.commit_file.as_ref().unwrap_or(&pin.read.file);
-    let path = root.join(file);
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("pin {}: cannot read {}", pin.name, path.display()))?;
+    let text = read(root, pin, pin.read.commit_file.as_ref())?;
     let re = regex::Regex::new(regex)?;
     Ok(re
         .captures(&text)
@@ -58,10 +65,97 @@ pub fn pinned_commit(root: &Path, pin: &PinCfg) -> Result<Option<String>> {
         .map(|m| m.as_str().to_string()))
 }
 
+/// The SHA-256 of the assets `pin` uses (`read.assets`); None if it lists none.
+fn pinned_assets(root: &Path, pin: &PinCfg) -> Result<Option<Vec<String>>> {
+    let Some(regex) = &pin.read.assets else {
+        return Ok(None);
+    };
+    let text = read(root, pin, pin.read.assets_file.as_ref())?;
+    let re = regex::Regex::new(regex)?;
+    Ok(Some(re.captures_iter(&text).filter_map(|c| c.get(1)).map(|m| m.as_str().to_string()).collect()))
+}
+
+/// The release a pin names, as its upstream has it now.
+#[derive(Debug, Clone, Default)]
+pub struct Stands {
+    /// What the pin says.
+    pub label: String,
+    /// The tag of that release. `by: build`: the `-pre` tag as long as the
+    /// label's version is not released.
+    pub tag: String,
+    /// The tag is there.
+    pub exists: bool,
+    /// The pin names what the tag names now.
+    pub current: bool,
+    /// It named it, and that was built again since.
+    pub moved: bool,
+}
+
+pub fn stands(root: &Path, pin: &PinCfg) -> Result<Stands> {
+    let label = pinned(root, pin)?;
+    if pin.by == PinBy::Build {
+        return stands_by_build(root, pin, label);
+    }
+    let commit = tag_commit(pin, &label)?;
+    Ok(Stands {
+        tag: label.clone(),
+        exists: commit.is_some(),
+        current: match &commit {
+            Some(c) => current_at(root, pin, &label, c)?,
+            None => false,
+        },
+        moved: moved(root, pin, &label, commit.as_deref())?,
+        label,
+    })
+}
+
+fn stands_by_build(root: &Path, pin: &PinCfg, label: String) -> Result<Stands> {
+    let gone = Stands { tag: label.clone(), label: label.clone(), ..Stands::default() };
+    let fin = final_tag(&label);
+    // By the releases, not the tags: a promotion that was interrupted has
+    // pushed the final tag, and its release is still the pre-release.
+    let (tag, release) = if let Some(r) = release_of(pin, fin)? {
+        (fin.to_string(), r)
+    } else if let Some(r) = release_of(pin, &pre_tag(fin))? {
+        (pre_tag(fin), r)
+    } else {
+        return Ok(gone);
+    };
+    let Some(commit) = tag_commit(pin, &tag)? else {
+        return Ok(gone);
+    };
+    let same_commit = pinned_commit(root, pin)?.is_some_and(|have| {
+        // A -pre tag that moved on is another build, whatever its release
+        // still says; a released one was built before its tag was made.
+        commit.eq_ignore_ascii_case(&have)
+            || (!is_pre(&tag) && release.built_commit().is_some_and(|b| b.eq_ignore_ascii_case(&have)))
+    });
+    let same_assets = pinned_assets(root, pin)?.is_none_or(|l| !l.is_empty() && l.iter().all(|d| release.has_digest(d)));
+    let current = label == fin && same_commit && same_assets;
+    Ok(Stands { label, tag, exists: true, current, moved: !current })
+}
+
+/// The published release `tag` of the pin's upstream: a final one for a final
+/// tag, a pre-release for a `-pre` one.
+fn release_of(pin: &PinCfg, tag: &str) -> Result<Option<gh::Release>> {
+    let r = gh::view_of(&pin.repo, tag).with_context(|| format!("pin {}", pin.name))?;
+    Ok(r.filter(|r| !r.is_draft && r.is_prerelease == is_pre(tag)))
+}
+
+/// What `pin` says once it is pinned to `tag`.
+fn label_for<'t>(pin: &PinCfg, tag: &'t str) -> &'t str {
+    if pin.by == PinBy::Build { final_tag(tag) } else { tag }
+}
+
+/// `update` of `pin` for `tag`.
+pub fn update_command(pin: &PinCfg, tag: &str) -> String {
+    pin.update.replace("{tag}", label_for(pin, tag)).replace("{from}", tag)
+}
+
 /// Whether `pin` names `tag` at `commit` (the tag's commit on the upstream's
 /// remote). A pin without `read.commit` is current when it names the tag,
 /// except a `-pre` tag: that one may have moved, and nothing says it has not.
-pub fn current_at(root: &Path, pin: &PinCfg, tag: &str, commit: &str) -> Result<bool> {
+fn current_at(root: &Path, pin: &PinCfg, tag: &str, commit: &str) -> Result<bool> {
     if pinned(root, pin)? != tag {
         return Ok(false);
     }
@@ -73,7 +167,7 @@ pub fn current_at(root: &Path, pin: &PinCfg, tag: &str, commit: &str) -> Result<
 
 /// Whether the `-pre` tag `tag` the pin names was re-cut since: the commit the
 /// pin records is not `now`, the tag's.
-pub fn moved(root: &Path, pin: &PinCfg, tag: &str, now: Option<&str>) -> Result<bool> {
+fn moved(root: &Path, pin: &PinCfg, tag: &str, now: Option<&str>) -> Result<bool> {
     let Some(now) = now.filter(|_| is_pre(tag)) else {
         return Ok(false);
     };
@@ -85,6 +179,11 @@ pub fn pre_tag(tag: &str) -> String {
     format!("{tag}-pre")
 }
 
+/// The final tag of `tag`, final or `-pre`.
+pub fn final_tag(tag: &str) -> &str {
+    tag.strip_suffix("-pre").unwrap_or(tag)
+}
+
 pub fn is_pre(tag: &str) -> bool {
     tag.ends_with("-pre")
 }
@@ -93,8 +192,7 @@ pub fn is_pre(tag: &str) -> bool {
 /// another product's tag or one that is no version.
 pub fn version_of(tag: &str, prefix: &str) -> Option<Vec<u64>> {
     let v = tag.strip_prefix(prefix)?.strip_prefix('v')?;
-    let v = v.strip_suffix("-pre").unwrap_or(v);
-    v.split('.').map(|n| n.parse().ok()).collect()
+    final_tag(v).split('.').map(|n| n.parse().ok()).collect()
 }
 
 /// The newest version among `tags`, those of other products left out.
@@ -188,7 +286,7 @@ pub struct Status {
     /// The pinned tag exists on the upstream's remote.
     pub exists: bool,
     /// The pinned `-pre` tag was re-cut since: the pin's commit is not the
-    /// tag's any more.
+    /// tag's any more. `by: build`: the release is another build.
     pub moved: bool,
 }
 
@@ -214,14 +312,8 @@ impl Status {
 }
 
 pub fn status(root: &Path, pin: &PinCfg) -> Result<Status> {
-    let pinned = pinned(root, pin)?;
-    let commit = tag_commit(pin, &pinned)?;
-    Ok(Status {
-        exists: commit.is_some(),
-        moved: moved(root, pin, &pinned, commit.as_deref())?,
-        upstream: upstream(pin)?,
-        pinned,
-    })
+    let s = stands(root, pin)?;
+    Ok(Status { pinned: s.tag, exists: s.exists, moved: s.moved, upstream: upstream(pin)? })
 }
 
 /// `release pins`.
@@ -250,10 +342,14 @@ pub fn print_status(root: &Path, pins: &[PinCfg]) -> Result<()> {
 }
 
 /// The guard of the release modes. `strict` (`--rc`, `--release`): a pin to a
-/// pre-release or to a tag that is gone is refused. Otherwise (a plain
-/// pre-release) it is a warning.
+/// pre-release or to a tag that is gone is refused, as is one `by: build` to
+/// another build than the released one. Otherwise (a plain pre-release) it is
+/// a warning.
 pub fn guard(root: &Path, pins: &[PinCfg], strict: bool) -> Result<()> {
     let problem = |pin: &PinCfg| -> Result<Option<String>> {
+        if pin.by == PinBy::Build {
+            return Ok(build_problem(pin, &stands(root, pin)?));
+        }
         let tag = pinned(root, pin)?;
         if is_pre(&tag) {
             return Ok(Some(format!(
@@ -276,6 +372,20 @@ pub fn guard(root: &Path, pins: &[PinCfg], strict: bool) -> Result<()> {
         eprintln!("Warning: {p}");
     }
     Ok(())
+}
+
+/// What keeps a pin `by: build` from being released.
+fn build_problem(pin: &PinCfg, s: &Stands) -> Option<String> {
+    let (name, tag) = (&pin.name, &s.tag);
+    if !s.exists {
+        Some(format!("pin {name}: {} has no release {tag}", pin.repo))
+    } else if !s.current {
+        Some(format!("pin {name} names another build than {tag} of {}:  release pin {name} {tag}", pin.repo))
+    } else if is_pre(tag) {
+        Some(format!("pin {name} is the pre-release {tag}: release that first; the pin can stay as it is"))
+    } else {
+        None
+    }
 }
 
 /// A tag safe to put into a shell command line.
@@ -336,7 +446,21 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
     }
     let commit = tag_commit(pin, &tag)?
         .with_context(|| format!("pin {}: {} has no tag {tag}", pin.name, pin.remote()))?;
-    if current_at(root, pin, &tag, &commit)? {
+    let label = label_for(pin, &tag);
+    let is_current = || match pin.by {
+        PinBy::Tag => current_at(root, pin, &tag, &commit),
+        // Another label is another version: no need to ask for its release.
+        PinBy::Build if pinned(root, pin)? != label => Ok(false),
+        PinBy::Build => stands(root, pin).map(|s| s.current && s.tag == tag),
+    };
+    if pin.by == PinBy::Build {
+        let release = release_of(pin, &tag)?
+            .with_context(|| format!("pin {}: {} has no release {tag}", pin.name, pin.repo))?;
+        if is_pre(&tag) && !release.built_commit().is_some_and(|b| b.eq_ignore_ascii_case(&commit)) {
+            bail!("pin {}: the build of {tag} in {} is not finished", pin.name, pin.repo);
+        }
+    }
+    if is_current()? {
         println!("{}: already pinned to {tag}.", pin.name);
         return Ok(None);
     }
@@ -355,10 +479,7 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
             before.join(", ")
         );
     }
-    let cmd = pin
-        .update
-        .replace("{tag}", &tag)
-        .replace("{commit}", &commit);
+    let cmd = update_command(pin, &tag).replace("{commit}", &commit);
     let subject = crate::state::pin_subject(&pin.name, &tag);
     if ui.dry_run {
         println!("[dry-run] {cmd}");
@@ -391,11 +512,17 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
             outside.join(", ")
         );
     }
-    if pinned(root, pin)? != tag {
+    if pinned(root, pin)? != label {
         bail!(
-            "pin {}: after the update, {} still does not name {tag}; nothing is committed",
+            "pin {}: after the update, {} still does not name {label}; nothing is committed",
             pin.name,
             pin.read.file.display()
+        );
+    }
+    if pin.by == PinBy::Build && !is_current()? {
+        bail!(
+            "pin {}: after the update, read.commit and read.assets do not give the build of {tag} ({commit}); nothing is committed",
+            pin.name
         );
     }
     if changed.is_empty() {

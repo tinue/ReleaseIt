@@ -67,7 +67,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     } else {
         squash_merge_and_tag(ctx, &branch, pre_assets)?;
     }
-    retarget_and_verify(ctx, pre_assets)
+    retarget_and_verify(ctx, &pre)
 }
 
 /// Origin's -pre tag, which may have moved.
@@ -171,6 +171,14 @@ fn require_built_tree(ctx: &Ctx, branch: &str) -> Result<()> {
             ctx.pre_tag
         );
     }
+    let pushed = format!("origin/{branch}");
+    if !sh::succeeds("git", &["merge-base", "--is-ancestor", &ctx.pre_tag, &pushed]) {
+        eprintln!(
+            "Warning: the commit {} was built from is not on {pushed}. Once that tag is removed, nothing keeps the commit \
+             for projects that pin this build.",
+            ctx.pre_tag
+        );
+    }
     Ok(())
 }
 
@@ -180,8 +188,9 @@ fn remove_pre_tag(ctx: &Ctx) {
     ctx.run_lenient("git", &["tag", "-d", &ctx.pre_tag]);
 }
 
-fn retarget_and_verify(ctx: &Ctx, pre_assets: usize) -> Result<()> {
-    let notes_file = ctx.notes_file()?;
+fn retarget_and_verify(ctx: &Ctx, pre: &gh::Release) -> Result<()> {
+    let pre_assets = pre.assets.len();
+    let notes_file = gh::notes_built(ctx, pre.built_commit().as_deref())?;
     let title = ctx.cfg.title(&ctx.version);
     println!("Retargeting {}'s GitHub release onto {} in place (no re-upload)…", ctx.pre_tag, ctx.tag);
     ctx.run(

@@ -15,6 +15,9 @@ case "$1 $2" in
   "release view")
     if [ -e "$GH_STATE/no-login" ]; then echo "HTTP 401: Bad credentials" >&2; exit 1; fi
     f="$GH_STATE/$3.json"; [ -f "$f" ] || { echo "release not found" >&2; exit 1; }
+    # $GH_STATE/digest: the SHA-256 of an asset every release has.
+    if [ -e "$GH_STATE/digest" ]; then
+      sed "s#\"assets\":\[#&{\"name\":\"lib\",\"digest\":\"sha256:$(cat "$GH_STATE/digest")\"}#" "$f" > "$GH_STATE/view.tmp.$$"; f="$GH_STATE/view.tmp.$$"; fi
     b=$(grep -o '<!-- releaseit: [^>]*-->' "$GH_STATE/$3.body" 2>/dev/null); sed "s#}\$#,\"body\":\"$b\"}#" "$f" ;;
   "release list")
     f="$GH_STATE/list-$(echo "$4" | tr / _).json"; if [ -f "$f" ]; then cat "$f"; else echo "[]"; fi ;;
