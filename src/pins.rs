@@ -340,6 +340,13 @@ pub fn repin(ui: &Ui, root: &Path, pin: &PinCfg, tag: Option<&str>) -> Result<Op
         println!("{}: already pinned to {tag}.", pin.name);
         return Ok(None);
     }
+    if is_pre(&tag) && pin.read.commit.is_none() {
+        eprintln!(
+            "Warning: pin {}: the tag {tag} moves when its pre-release is cut again, and the pin does not record its \
+             commit (`read.commit`): nothing will tell that it is outdated",
+            pin.name
+        );
+    }
     let before = changed_paths(root)?;
     if !before.is_empty() {
         bail!(
