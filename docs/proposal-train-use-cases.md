@@ -202,6 +202,10 @@ survive.
 **R12. The summary names the members**: "Released: cuasm v1.1.0, sde v1.1.0.
 Skipped: sdk (released, nothing new)." Today it lists bare tags.
 
+**R13. GitHub Actions are started only by `release`**, by dispatch: no workflow runs on a
+push, a tag or a pull request, and none publishes. `kind: github-tag-push` is therefore
+gone. The one exception is Calc-U-Site, which a push to main publishes.
+
 ## 6. Changes in the products
 
 `train:` can only go in once a `release` that knows it is installed: an older one
@@ -211,6 +215,8 @@ nothing new: the 0.6.0 build installed on this Mac already reads them.
 | Project | Change | Source |
 |---|---|---|
 | cuasm, sde, SDK | `train:` | R6 |
+| cuasm, sde | `release.yml` by dispatch only, without its `publish` job; `github-dispatch` in `release.yaml` | R13 |
+| sde | `ci.yml` deleted; its `--no-default-features` test into `checks` | R13 |
 | SDK | `commit: '(?m)^CUASM_COMMIT=(\S+)'` in the cuasm pin's `read` | its TODO.md |
 | sde | `commit: 'Calc-U-Asm\?tag=[^#]+#([0-9a-f]+)'`, `commit_file: Cargo.lock` | its todo.md, 10 |
 | Calc-U | `pin.sh` takes `{commit}` and writes `vendor/sharpdx/COMMIT`; `commit` and `commit_file` in both emulators | its TODO.md |
@@ -245,3 +251,6 @@ forms `train run` and `train local`.
   reports it with the solution and does not do it by itself (R2).
 - **Two builds per downstream** are accepted for a full build on clean tags (R7a).
 - **A pin on a `-pre` always carries its commit**; the train enforces it (R7c).
+- **GitHub Actions only by dispatch** from `release`; sde's `ci.yml` is deleted (R13).
+- **`release` or `--rc` on a finished pre-release of the same state** skips, exit 0. To
+  build again takes a new commit (R3, R9).
