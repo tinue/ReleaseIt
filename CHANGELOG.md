@@ -2,6 +2,11 @@
 
 ## [0.9.0] - work in progress
 
+- **Pins can name the build instead of the tag**: `by: build` in a pin. It records the commit and the SHA-256 of the assets it uses, which stay the same when the upstream's candidate is released. `release train --release` then re-pins and builds nothing, it only promotes. A pin to a candidate that was built again since is still re-pinned and its product rebuilt. Pins by tag work as before, and both kinds mix.
+  - `read.assets` (and `assets_file`) finds the SHA-256s. The `update` command gets `{from}`, the tag the release has right now; `{tag}` is the final one.
+  - Keep the upstream's dev branches: the pinned commit is on one of them.
+- **A release keeps the commit it was built from** in its notes, invisibly, as its pre-release did. `--release` warns when that commit is not on the pushed dev branch.
+
 ## [0.8.0] - 2026-12-18
 
 - **The train runs up to the product it is started in**, for every product, not only those at its end: it works on that one and what it is built on. Other members that pin one of these only get the pin, right after that upstream; what comes after them is not touched. `--next` and `--local` work on the same products. `release train status` always shows the full train.

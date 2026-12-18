@@ -3,7 +3,7 @@
 //! train from starting. No git and no GitHub here.
 
 use super::facts::{Facts, Pin, Version};
-use crate::pins::{is_pre, supersedes};
+use crate::pins::{is_pre, pre_tag, supersedes};
 use crate::simplified;
 use crate::state::{Phase, Pre};
 
@@ -32,7 +32,7 @@ impl Mode {
 pub enum Action {
     PreRelease,
     Candidate,
-    /// The candidate again if the pins changed it, then the release.
+    /// The candidate again if re-pinning changed it, then the release.
     Release,
     /// Finish a release that was interrupted.
     FinishRelease,
@@ -85,6 +85,8 @@ pub struct Selection<'a> {
 enum Offer {
     /// A tag this train makes, or moves.
     New(String),
+    /// The release this train makes of its candidate, as that was built.
+    Promoted(String),
     /// A tag that is there already.
     There(String),
     /// It needs a new version first: whatever that will be is new.
@@ -133,7 +135,8 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
                 stopped.push(format!("pin {} is on {}: {why}", pin.name, pin.tag));
             }
             Offer::Nothing(_) => {}
-            Offer::New(_) | Offer::NextVersion => news.push((k, &offers[up])),
+            Offer::Promoted(t) if names_build_of(pin, t) => {}
+            Offer::New(_) | Offer::Promoted(_) | Offer::NextVersion => news.push((k, &offers[up])),
             Offer::There(t) if newer(pin, t) => news.push((k, &offers[up])),
             Offer::There(_) => {}
         }
@@ -141,7 +144,7 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
     let repins: Vec<(usize, String)> = news
         .iter()
         .filter_map(|(k, o)| match o {
-            Offer::New(t) | Offer::There(t) => Some((*k, t.clone())),
+            Offer::New(t) | Offer::Promoted(t) | Offer::There(t) => Some((*k, t.clone())),
             _ => None,
         })
         .collect();
@@ -149,7 +152,7 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
     if !sel.picked.contains(&i) {
         plan.skipped.push((i, "left out".into()));
         for (k, o) in &news {
-            if let (Offer::New(t), Some(up)) = (o, m.pins[*k].up) {
+            if let (Offer::New(t) | Offer::Promoted(t), Some(up)) = (o, m.pins[*k].up) {
                 let below = downstreams(facts, sel, i);
                 plan.warnings.push(format!(
                     "{name} is left out and does not get {} {}{}",
@@ -234,6 +237,11 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
                 problems.push(format!("pin {} is the pre-release {} of {}, which is not in the train", pin.name, pin.tag, pin.repo));
             } else if !pin.exists {
                 problems.push(format!("pin {}: {} has no tag {}", pin.name, pin.repo, pin.tag));
+            } else if pin.by_build && !pin.current {
+                problems.push(format!(
+                    "pin {} names another build than {} of {}:  release -C {} pin {0} {1}",
+                    pin.name, pin.tag, pin.repo, m.dir
+                ));
             }
         }
     }
@@ -241,7 +249,13 @@ fn member(facts: &[Facts], mode: Mode, sel: &Selection, i: usize, offers: &[Offe
     check_by_commit(i, m, &repins, plan);
     let pins = if action == Action::FinishRelease { vec![] } else { repins };
     plan.steps.push(Step { member: i, pins, action, tag: Some(tag.clone()) });
-    Offer::New(tag)
+    if builds { Offer::New(tag) } else { Offer::Promoted(tag) }
+}
+
+/// Whether `pin` names the candidate that becomes the release `tag`: nothing
+/// changes for it then.
+fn names_build_of(pin: &Pin, tag: &str) -> bool {
+    pin.by_build && pin.current && (pin.tag == tag || pin.tag == pre_tag(tag))
 }
 
 /// What a member that does nothing in this train offers: its newest release,
@@ -275,9 +289,9 @@ fn no_version(facts: &[Facts], i: usize, v: &Version, news: &[(usize, &Offer)], 
         let pin = &m.pins[*k];
         let up = pin.up.map_or(pin.name.as_str(), |u| facts[u].name.as_str());
         match offer {
-            Offer::New(t) | Offer::There(t) => {
+            Offer::New(t) | Offer::Promoted(t) | Offer::There(t) => {
                 let n = number(t, &pin.prefix);
-                let is = if matches!(offer, Offer::New(_)) { "in this train" } else { "newer than its pin" };
+                let is = if !matches!(offer, Offer::There(_)) { "in this train" } else { "newer than its pin" };
                 why.push(format!("{up} {n} is {is}"));
                 notes.push(format!("{up} {n}"));
             }
@@ -383,11 +397,11 @@ fn check_by_commit(i: usize, m: &Facts, repins: &[(usize, String)], plan: &mut P
 }
 
 /// Whether `tag` is something new for `pin`: a later version, the release of
-/// the pre-release it names, or the same `-pre` at another commit. Never an
-/// older one.
+/// the pre-release it names, or the same `-pre` at another commit (`by: build`:
+/// another build of the same release). Never an older one.
 pub(super) fn newer(pin: &Pin, tag: &str) -> bool {
     if pin.tag == tag {
-        return is_pre(tag) && !pin.current;
+        return (is_pre(tag) || pin.by_build) && !pin.current;
     }
     supersedes(tag, &pin.tag, &pin.prefix).unwrap_or(true)
 }
@@ -663,6 +677,42 @@ pub(super) mod tests {
         let mut f = candidates();
         f[1].pins[0].by_commit = false;
         assert!(all(&f, Mode::Release).problems.is_empty());
+    }
+
+    /// Pins by build are right as they are once the candidate is released.
+    #[test]
+    fn a_promoted_build_is_nothing_new() {
+        let by_build = || {
+            let mut f = candidates();
+            f.iter_mut().flat_map(|m| &mut m.pins).for_each(|p| p.by_build = true);
+            f
+        };
+        let mut f = by_build();
+        v(&mut f, 2).unsimplified = Some("2 commit(s) behind".into());
+        let p = all(&f, Mode::Release);
+        assert!(p.problems.is_empty() && members(&p) == [0, 1, 2], "{p:?}");
+        assert!(p.steps.iter().all(|s| s.pins.is_empty() && s.action == Action::Release), "{p:?}");
+        // Its promotion was interrupted.
+        let mut f = by_build();
+        v(&mut f, 0).phase = Promoting;
+        assert!(all(&f, Mode::Release).steps[1].pins.is_empty());
+        // sde names another build of cuasm: it is built again, so emu is too.
+        let mut f = by_build();
+        f[1].pins[0].current = false;
+        let p = all(&f, Mode::Release);
+        assert_eq!([1, 2].map(|i| p.steps[i].pins.clone()), [1, 2].map(|_| vec![(0, "v1.1.0".to_string())]), "{p:?}");
+        // The same once cuasm is released.
+        (v(&mut f, 0).phase, v(&mut f, 0).last_final) = (Released, Some("v1.1.0".into()));
+        f[1].pins[0].tag = "v1.1.0".into();
+        assert_eq!(all(&f, Mode::Release).steps[0].pins, [(0, "v1.1.0".to_string())]);
+        // Current, but on the last release.
+        let mut f = by_build();
+        f[1].pins[0].tag = "v1.0.0".into();
+        assert_eq!(all(&f, Mode::Release).steps[1].pins, [(0, "v1.1.0".to_string())]);
+        // Outside the train.
+        let mut f = by_build();
+        f[0].pins = vec![Pin { name: "x".into(), repo: "me/x".into(), tag: "v2.0.0".into(), exists: true, by_build: true, ..Pin::default() }];
+        assert!(all(&f, Mode::Release).problems[0].1.contains("pin x names another build than v2.0.0 of me/x"));
     }
 
     #[test]

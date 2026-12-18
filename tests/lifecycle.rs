@@ -470,7 +470,9 @@ fn an_interrupted_release_is_finished_by_running_it_again() {
         assert_eq!(git(&env.remote, &["rev-parse", "v0.1.0^{commit}"]), git(&env.remote, &["rev-parse", "main"]));
         assert_eq!(git(&env.work, &["rev-parse", "--abbrev-ref", "HEAD"]), "dev-0.1.0");
         assert!(env.gh.state.join("v0.1.0.json").exists());
-        assert!(!fs::read_to_string(env.gh.state.join("v0.1.0.body")).unwrap().contains("releaseit:"));
+        // The release still says what it was built from.
+        let built = format!("<!-- releaseit: built {} -->", git(&env.work, &["rev-parse", "dev-0.1.0"]));
+        assert!(fs::read_to_string(env.gh.state.join("v0.1.0.body")).unwrap().contains(&built));
     };
     // origin refuses pushes to refs matching `what`.
     let refuse = |env: &Env, what: &str| {

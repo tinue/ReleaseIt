@@ -22,6 +22,9 @@ pub struct Release {
 #[derive(Debug, Deserialize)]
 pub struct Asset {
     pub name: String,
+    /// "sha256:…"; none for assets uploaded before GitHub recorded it.
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 impl Release {
@@ -29,8 +32,14 @@ impl Release {
         self.assets.iter().map(|a| a.name.clone()).collect()
     }
 
-    /// The commit this pre-release was built from, recorded when it was
-    /// finished (`finish_pre`).
+    /// Whether an asset has this SHA-256.
+    pub fn has_digest(&self, sha256: &str) -> bool {
+        let digests = self.assets.iter().filter_map(|a| a.digest.as_deref()?.strip_prefix("sha256:"));
+        digests.into_iter().any(|d| d.eq_ignore_ascii_case(sha256))
+    }
+
+    /// The commit this release was built from, recorded when its pre-release
+    /// was finished (`finish_pre`) and kept when that is promoted.
     pub fn built_commit(&self) -> Option<String> {
         let re = regex::Regex::new(r"<!-- releaseit: built ([0-9a-f]+) -->").unwrap();
         Some(re.captures(&self.body)?[1].to_string())
@@ -60,7 +69,16 @@ pub fn view(tag: &str) -> Result<Option<Release>> {
 /// none. Only GitHub's own "release not found" means none: no login or no
 /// connection is an error, never "not released".
 pub fn view_in(dir: &Path, tag: &str) -> Result<Option<Release>> {
-    let args = ["release", "view", tag, "--json", "isPrerelease,isDraft,assets,url,body"];
+    view_with(dir, tag, &[])
+}
+
+/// The release for `tag` of the GitHub repository `repo` (`owner/name`).
+pub fn view_of(repo: &str, tag: &str) -> Result<Option<Release>> {
+    view_with(Path::new("."), tag, &["-R", repo])
+}
+
+fn view_with(dir: &Path, tag: &str, more: &[&str]) -> Result<Option<Release>> {
+    let args = [&["release", "view", tag, "--json", "isPrerelease,isDraft,assets,url,body"], more].concat();
     let (ok, out, err) = sh::output_in(dir, "gh", &args)?;
     if ok {
         return Ok(Some(serde_json::from_str(&out).context("gh release view: unexpected answer")?));
@@ -73,11 +91,20 @@ pub fn view_in(dir: &Path, tag: &str) -> Result<Option<Release>> {
 
 /// The last step of a pre-release: record in its notes, invisibly, that it
 /// was built from `commit`. Without it the pre-release counts as unfinished.
-/// The promotion writes the notes again, so no release carries it.
 pub fn finish_pre(ctx: &Ctx, commit: &str) -> Result<()> {
-    let mut notes = tempfile::NamedTempFile::new()?;
-    write!(notes, "{}\n<!-- releaseit: built {commit} -->\n", ctx.release_notes()?)?;
+    let notes = notes_built(ctx, Some(commit))?;
     ctx.run("gh", &["release", "edit", &ctx.pre_tag, "--notes-file", sh::path_str(notes.path())?])
+}
+
+/// The release notes, with the commit the release was built from if that is
+/// known. A release keeps it: on dev branches its tag is on another commit,
+/// and a pin `by: build` names this one.
+pub fn notes_built(ctx: &Ctx, commit: Option<&str>) -> Result<tempfile::NamedTempFile> {
+    let mut notes = ctx.notes_file()?;
+    if let Some(commit) = commit {
+        write!(notes, "\n<!-- releaseit: built {commit} -->\n")?;
+    }
+    Ok(notes)
 }
 
 /// Create or update the pre-release for `ctx.pre_tag` with `assets`.

@@ -201,6 +201,14 @@ fn by_commit(yaml: &str) -> String {
     yaml.replace("regex: '^up=(\\S+)' }", "regex: '^up=(\\S+)', commit: '(?m)^commit=(\\S+)' }")
 }
 
+/// `yaml` whose pin names the build: commit, and any `asset=` lines.
+fn by_build(yaml: &str) -> String {
+    by_commit(yaml)
+        .replace("    read: {", "    by: build\n    read: {")
+        .replace("commit=(\\S+)' }", "commit=(\\S+)', assets: '(?m)^asset=(\\S+)' }")
+        .replace("'up=%s\\ncommit=%s\\n' {tag} {commit} >", "'up=%s\\ncommit=%s\\nasset=%s\\nfrom=%s\\n' {tag} {commit} \"$(cat ../asset)\" {from} >")
+}
+
 #[test]
 fn a_pre_release_pin_is_refused_at_rc_and_re_pinned() {
     let w = World::new();
@@ -942,6 +950,19 @@ fn local_builds_upstreams_first_with_their_paths() {
     assert_eq!(fs::read_to_string(w.path("log")).unwrap(), format!("pin {}\nbuilt-down\n", up_root.display()));
 }
 
+/// A local build never looks at the pin, whatever it names.
+#[test]
+fn a_pin_by_build_is_no_matter_for_a_local_build() {
+    let w = World::new();
+    let (up, down) = two_local_projects(&w);
+    to_builds(&down);
+    let deps = fs::read_to_string(down.join("deps.txt")).unwrap();
+    w.train_ok(&down, &["train", "--local"]);
+    let up_root = fs::canonicalize(&up).unwrap();
+    assert_eq!(fs::read_to_string(w.path("log")).unwrap(), format!("built-up\npin {}\nbuilt-down\n", up_root.display()));
+    assert_eq!(fs::read_to_string(down.join("deps.txt")).unwrap(), deps);
+}
+
 /// `release --local`: one project, against its upstreams' checkouts, found
 /// through the train file; the upstreams are not built.
 #[test]
@@ -1227,4 +1248,212 @@ fn status_in_a_repository_with_several_products() {
     let (a, b) = (of("a"), of("b"));
     assert!(a.contains("uncommitted changes") && !a.contains("not in sync"), "{a}");
     assert!(b.contains("uncommitted changes") && b.contains("not in sync: 1 file not committed"), "{b}");
+}
+
+/// The asset every release has from now on, as GitHub and the pins' `update`
+/// (../asset) give it.
+fn asset(w: &World, sha256: &str) {
+    fs::write(w.path("asset"), sha256).unwrap();
+    fs::write(w.gh.state.join("digest"), sha256).unwrap();
+}
+
+/// Change the project at `dir` to pins `by: build`.
+fn to_builds(dir: &Path) {
+    let yaml = fs::read_to_string(dir.join("release.yaml")).unwrap().replace(", commit: '(?m)^commit=(\\S+)'", "");
+    let new = by_build(&yaml);
+    assert!(new.contains("by: build") && new.contains("assets:") && new.contains("{from}"), "{new}");
+    fs::write(dir.join("release.yaml"), new).unwrap();
+    git(dir, &["commit", "-q", "-am", "pin by build"]);
+    git(dir, &["push", "-q"]);
+    simplified(dir);
+}
+
+fn build_train(w: &World) -> (PathBuf, PathBuf) {
+    asset(w, "aa11");
+    let (up, down) = pre_train(w);
+    to_builds(&down);
+    (up, down)
+}
+
+fn add_commit(dir: &Path, file: &str) {
+    fs::write(dir.join(file), file).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", file]);
+    git(dir, &["push", "-q"]);
+    simplified(dir);
+}
+
+/// How often `tag` was built: each build ends with recording its commit.
+fn builds_of(w: &World, tag: &str) -> usize {
+    let is_build = |l: &&str| l.starts_with(&format!("release edit {tag} --notes-file"));
+    w.gh.log().lines().filter(is_build).count()
+}
+
+/// The candidate's pin is the release's: `--release` re-pins and builds nothing.
+#[test]
+fn a_pin_by_build_outlives_the_promotion() {
+    let w = World::new();
+    let (up, down) = build_train(&w);
+    w.train_ok(&down, &["--yes", "train", "--rc"]);
+    let built = remote_commit(&up, "up-v0.1.0-pre");
+    let deps = format!("up=up-v0.1.0\ncommit={built}\nasset=aa11\nfrom=up-v0.1.0-pre\n");
+    assert_eq!(fs::read_to_string(down.join("deps.txt")).unwrap(), deps);
+    let head = git(&down, &["rev-parse", "HEAD"]);
+    assert_eq!(remote_commit(&down, "v0.1.0-pre"), head);
+    assert!(w.train_ok(&down, &["--yes", "train", "--rc"]).contains("Release candidates: nothing."));
+    let pins = w.ok(&down, &["pins"]);
+    assert!(pins.contains("up-v0.1.0-pre") && pins.contains("PRE") && !pins.contains("MOVED"), "{pins}");
+    assert!(w.ok(&down, &["pin", "up", "up-v0.1.0-pre"]).contains("already pinned to up-v0.1.0-pre"));
+    // By hand: not before the upstream is released.
+    assert!(w.fails(&down, &["--yes", "--release"]).contains("pin up is the pre-release up-v0.1.0-pre: release that first"));
+    let err = w.train_fails(&down, &["--yes", "train", "--release", "--from", "down"]);
+    assert!(err.contains("up 0.1.0 is not released; release it in this train"), "{err}");
+
+    let out = w.train_ok(&down, &["--yes", "train", "--release"]);
+    assert!(out.contains("Released: up up-v0.1.0, down v0.1.0."), "{out}");
+    assert!(!out.contains("pin up to") && !out.contains("again; release"), "{out}");
+    assert_ne!(remote_commit(&up, "up-v0.1.0"), built, "the release is a squash commit");
+    assert_eq!(git(&down, &["rev-parse", "HEAD"]), head);
+    assert_eq!((builds_of(&w, "up-v0.1.0-pre"), builds_of(&w, "v0.1.0-pre")), (1, 1));
+    assert_eq!(git(&down, &["show", "main:deps.txt"]), deps.trim());
+    assert!(!w.ok(&down, &["pins"]).contains("MOVED"));
+    let again = w.train_ok(&down, &["--yes", "train", "--release"]);
+    assert!(again.contains("Released: nothing. Skipped: up (released, nothing new), down (released, nothing new)."), "{again}");
+}
+
+/// Released by hand, one after the other: the same.
+#[test]
+fn a_pin_by_build_is_right_after_a_release_by_hand() {
+    let w = World::new();
+    let (up, down) = build_train(&w);
+    w.train_ok(&down, &["--yes", "train", "--rc"]);
+    let head = git(&down, &["rev-parse", "HEAD"]);
+    w.ok(&up, &["--yes", "--release"]);
+    w.ok(&down, &["--yes", "--release"]);
+    assert!(has_tag(&down, "v0.1.0"));
+    assert_eq!((git(&down, &["rev-parse", "HEAD"]), builds_of(&w, "v0.1.0-pre")), (head, 1));
+}
+
+/// The upstream's candidate is cut again after the downstream's: that one is
+/// re-pinned and built again, also when the upstream is released already.
+#[test]
+fn a_pin_by_build_to_a_re_cut_candidate_is_re_pinned() {
+    for released in [false, true] {
+        let w = World::new();
+        let (up, down) = build_train(&w);
+        w.train_ok(&down, &["--yes", "train", "--rc"]);
+        add_commit(&up, "more.txt");
+        w.ok(&up, &["--yes", "--rc"]);
+        assert!(w.ok(&down, &["pins"]).contains("PRE MOVED"));
+        if released {
+            w.ok(&up, &["--yes", "--release"]);
+            assert!(w.ok(&down, &["pins"]).contains("MOVED"));
+        }
+        assert!(w.fails(&down, &["--yes", "--release"]).contains("pin up names another build than up-v0.1.0"));
+        let out = w.train_ok(&down, &["--yes", "train", "--release"]);
+        assert!(out.contains("down: pin up to up-v0.1.0; build the candidate again; release v0.1.0"), "{out}");
+        assert_eq!(builds_of(&w, "v0.1.0-pre"), 2);
+        let commit = remote_commit(&up, "up-v0.1.0");
+        assert!(git(&down, &["show", "main:deps.txt"]).contains(&format!("commit={commit}")));
+    }
+}
+
+/// An asset that was replaced makes it another build, at the same commit; an
+/// update that does not take the new one is refused.
+#[test]
+fn a_replaced_asset_is_another_build() {
+    let w = World::new();
+    let (_, down) = build_train(&w);
+    w.train_ok(&down, &["--yes", "train", "--rc"]);
+    fs::write(w.gh.state.join("digest"), "bb22").unwrap();
+    assert!(w.ok(&down, &["pins"]).contains("MOVED"));
+    assert!(w.fails(&down, &["pin", "up", "up-v0.1.0-pre"]).contains("do not give the build of up-v0.1.0-pre"));
+    asset(&w, "bb22");
+    w.ok(&down, &["pin", "up", "up-v0.1.0-pre"]);
+    assert!(!w.ok(&down, &["pins"]).contains("MOVED"));
+}
+
+/// A build that is not finished cannot be pinned; neither can a tag without a
+/// release.
+#[test]
+fn a_pin_by_build_wants_a_finished_release() {
+    let w = World::new();
+    let (up, down) = build_train(&w);
+    w.ok(&up, &["--yes"]);
+    fs::write(w.gh.state.join("up-v0.1.0-pre.body"), "notes\n").unwrap();
+    let err = w.fails(&down, &["pin", "up", "up-v0.1.0-pre"]);
+    assert!(err.contains("the build of up-v0.1.0-pre in me/up is not finished"), "{err}");
+    assert!(w.fails(&down, &["pin", "up", "up-v0.0.9"]).contains("me/up has no release up-v0.0.9"));
+}
+
+/// A release without the built commit (an older ReleaseIt's): its tag's commit
+/// counts, so the downstream is re-pinned once.
+#[test]
+fn a_release_without_its_built_commit_goes_by_its_tag() {
+    let w = World::new();
+    let (up, down) = build_train(&w);
+    w.train_ok(&down, &["--yes", "train", "--rc"]);
+    w.ok(&up, &["--yes", "--release"]);
+    fs::write(w.gh.state.join("up-v0.1.0.body"), "notes\n").unwrap();
+    let out = w.train_ok(&down, &["--yes", "train", "--release"]);
+    assert!(out.contains("down: pin up to up-v0.1.0; build the candidate again"), "{out}");
+    assert!(git(&down, &["show", "main:deps.txt"]).contains(&format!("commit={}", remote_commit(&up, "up-v0.1.0"))));
+}
+
+/// The upstream's promotion stops halfway; the same command finishes it, and
+/// the downstream still needs no build.
+#[test]
+fn an_interrupted_promotion_keeps_the_pins_by_build() {
+    let w = World::new();
+    let (up, down) = build_train(&w);
+    w.train_ok(&down, &["--yes", "train", "--rc"]);
+    let head = git(&down, &["rev-parse", "HEAD"]);
+    fs::write(w.gh.state.join("fail-edit"), "").unwrap();
+    w.train_fails(&down, &["--yes", "train", "--release"]);
+    assert!(has_tag(&up, "up-v0.1.0"));
+    fs::remove_file(w.gh.state.join("fail-edit")).unwrap();
+    assert!(w.ok(&down, &["pins"]).contains("up-v0.1.0-pre"), "its release is still the pre-release");
+    let out = w.train_ok(&down, &["--yes", "train", "--release"]);
+    assert!(out.contains("Released: up up-v0.1.0, down v0.1.0.") && !out.contains("pin up to"), "{out}");
+    assert_eq!((git(&down, &["rev-parse", "HEAD"]), builds_of(&w, "v0.1.0-pre")), (head, 1));
+}
+
+/// up <- mid <- a, b and up <- side, with `mid` on a pin by tag: it is built
+/// again, and so is what is below it; `side`, by build, keeps its pin.
+#[test]
+fn pins_of_both_kinds_mix() {
+    let w = World::new();
+    asset(&w, "aa11");
+    let [_, mid, side, a, b] = branched_train(&w);
+    for dir in [&side, &a, &b] {
+        to_builds(dir);
+    }
+    let pins_of = || [&mid, &side, &a, &b].map(|d| fs::read_to_string(d.join("deps.txt")).unwrap());
+    w.train_ok(&a, &["--yes", "train", "--rc"]);
+    let rc = pins_of();
+    let out = w.train_ok(&a, &["--yes", "train", "--release"]);
+    assert!(out.contains("Released: up up-v0.1.0, mid mid-v0.1.0, a a-v0.1.0. Only pinned: b."), "{out}");
+    let fin = pins_of();
+    assert!(fin[0] != rc[0] && fin[1] == rc[1] && fin[2] != rc[2] && fin[3] != rc[3], "{rc:?} {fin:?}");
+    assert_eq!(["up", "mid", "a"].map(|n| builds_of(&w, &format!("{n}-v0.1.0-pre"))), [1, 2, 2]);
+}
+
+/// All by build: started at its end, the train only promotes.
+#[test]
+fn a_whole_train_by_build_is_built_once() {
+    let w = World::new();
+    asset(&w, "aa11");
+    let dirs = branched_train(&w);
+    dirs[1..].iter().for_each(|d| to_builds(d));
+    let heads = || dirs.each_ref().map(|d| git(d, &["rev-parse", "HEAD"]));
+    w.train_ok(&dirs[3], &["--yes", "train", "--rc"]);
+    let rc = heads();
+    let out = w.train_ok(&dirs[3], &["--yes", "train", "--release"]);
+    assert!(out.contains("Released: up up-v0.1.0, mid mid-v0.1.0, a a-v0.1.0.") && !out.contains("Only pinned"), "{out}");
+    assert_eq!(heads(), rc);
+    assert_eq!(["up", "mid", "a"].map(|n| builds_of(&w, &format!("{n}-v0.1.0-pre"))), [1, 1, 1]);
+    // What only got its pin goes on from there, on the released ones.
+    let out = w.train_ok(&dirs[4], &["--yes", "train", "--rc"]);
+    assert!(out.contains("Release candidates: b b-v0.1.0-pre."), "{out}");
+    assert_eq!(heads()[..4], rc[..4]);
 }
