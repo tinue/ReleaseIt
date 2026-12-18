@@ -32,6 +32,16 @@ pub fn pinned(root: &Path, pin: &PinCfg) -> Result<String> {
         .unwrap_or_default())
 }
 
+/// The tag `pin` named at the commit or tag `rev` of the project; None when
+/// the file was not there or said nothing.
+pub fn pinned_at(root: &Path, pin: &PinCfg, rev: &str) -> Option<String> {
+    let root = sh::path_str(root).ok()?;
+    let prefix = sh::try_capture("git", &["-C", root, "rev-parse", "--show-prefix"])?;
+    let file = format!("{rev}:{}", repo_path(&prefix, &pin.read.file));
+    let text = sh::try_capture("git", &["-C", root, "show", &file])?;
+    Some(regex::Regex::new(&pin.read.regex).ok()?.captures(&text)?.get(1)?.as_str().to_string())
+}
+
 /// The commit `pin` currently names (`read.commit`), if it records one.
 pub fn pinned_commit(root: &Path, pin: &PinCfg) -> Result<Option<String>> {
     let Some(regex) = &pin.read.commit else {

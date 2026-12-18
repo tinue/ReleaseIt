@@ -41,8 +41,10 @@
 //! each pin's `local` command with the upstream's path, then `local_build`. No
 //! git, no GitHub; `--check` wants every member clean, `--strict` also pushed.
 
+pub mod facts;
 mod file;
 mod local;
+pub mod plan;
 mod run;
 
 pub use file::FILE_NAME;

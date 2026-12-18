@@ -131,14 +131,42 @@ impl Project<'_> {
         if log.split('\0').skip(1).count().to_string() != all {
             return Ok(None);
         }
-        let own = self.git(&["rev-parse", "--show-prefix"])?;
-        let products = self.git(&["ls-files", "--full-name", "--", ":/release.yaml", ":/**/release.yaml"])?;
-        let products: Vec<&str> = products.lines().filter_map(|p| p.strip_suffix(crate::config::FILE_NAME)).collect();
-        let mut files: Vec<String> =
-            log.split(['\0', '\n']).filter(|f| !f.is_empty() && !of_another(f, own.trim(), &products)).map(String::from).collect();
+        let mut files = self.without_others(log.split(['\0', '\n']))?;
         files.sort();
         files.dedup();
         Ok(Some(files))
+    }
+
+    /// `files` (from the repository's top) without other products'.
+    fn without_others<'f>(&self, files: impl Iterator<Item = &'f str>) -> Result<Vec<String>> {
+        let own = self.git(&["rev-parse", "--show-prefix"])?;
+        let products = self.products()?;
+        Ok(files.filter(|f| !f.is_empty() && !of_another(f, &own, &products)).map(String::from).collect())
+    }
+
+    /// The directories of the repository's products, "" for its top.
+    fn products(&self) -> Result<Vec<String>> {
+        let out = self.git(&["ls-files", "--full-name", "--", ":/release.yaml", ":/**/release.yaml"])?;
+        Ok(out.lines().filter_map(|p| p.strip_suffix(crate::config::FILE_NAME)).map(String::from).collect())
+    }
+
+    /// How many files of the repository that belong to no product changed
+    /// since the release `tag`: 0 in a repository that is one project.
+    pub fn shared_since(&self, tag: &str) -> Result<usize> {
+        let own = self.git(&["rev-parse", "--show-prefix"])?;
+        if own.is_empty() {
+            return Ok(0);
+        }
+        let out = self.git(&["diff", "--name-only", tag, "HEAD", "--", ":/"])?;
+        Ok(self.without_others(out.lines())?.iter().filter(|f| !f.starts_with(&own)).count())
+    }
+
+    /// Whether the project's pins write all of `files` (from the top).
+    pub fn all_pin_files(&self, files: &[String]) -> Result<bool> {
+        let own = self.git(&["rev-parse", "--show-prefix"])?;
+        let pins: Vec<String> =
+            self.cfg.pins.iter().flat_map(|p| &p.files).map(|f| pins::repo_path(&own, f)).collect();
+        Ok(files.iter().all(|f| pins.iter().any(|p| f == p || f.starts_with(&format!("{p}/")))))
     }
 
     /// Bring origin's `tag` here: it may only be there.
@@ -209,8 +237,8 @@ impl Project<'_> {
 /// Whether `file` belongs to another product than the one in directory `own`:
 /// the nearest directory with a `release.yaml` (`products`, each "" or ending
 /// in "/") above it is that product's. The repository's top is everybody's.
-fn of_another(file: &str, own: &str, products: &[&str]) -> bool {
-    products.iter().filter(|d| file.starts_with(**d)).max_by_key(|d| d.len()).is_some_and(|d| !d.is_empty() && *d != own)
+fn of_another(file: &str, own: &str, products: &[String]) -> bool {
+    products.iter().filter(|d| file.starts_with(d.as_str())).max_by_key(|d| d.len()).is_some_and(|d| !d.is_empty() && d != own)
 }
 
 /// A commit ReleaseIt makes on its own (`--next`, `--rc`, `--reopen`).
@@ -226,12 +254,13 @@ mod tests {
 
     #[test]
     fn files_of_other_products() {
-        let products = ["products/a/", "products/b/"];
+        let products = ["products/a/", "products/b/"].map(String::from);
+        let with_top = ["", "products/a/"].map(String::from);
         assert!(of_another("products/b/x.c", "products/a/", &products));
         assert!(!of_another("products/a/x.c", "products/a/", &products));
         // Shared: everybody's.
         assert!(!of_another("vendor/lib/TAG", "products/a/", &products));
-        assert!(!of_another("README.md", "", &["", "products/a/"]));
-        assert!(of_another("products/a/x.c", "", &["", "products/a/"]));
+        assert!(!of_another("README.md", "", &with_top));
+        assert!(of_another("products/a/x.c", "", &with_top));
     }
 }
