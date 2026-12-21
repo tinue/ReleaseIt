@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 /// The findings that were there when the scan came to a repository: `<file>\t<line's text>`.
 const BASELINE: &str = ".winscan-baseline";
-const ENDINGS: &[&str] = &["*.rs", "*.cpp", "*.hpp", "*.h", "*.mm", "*.cc"];
+const ENDINGS: &[&str] = &["*.rs", "*.cpp", "*.hpp", "*.h", "*.cc"];
 
 macro_rules! re {
     ($name:ident, $($part:literal)+) => {
@@ -36,7 +36,13 @@ re!(SAFE, r"\bnative\(|shellPath\(|shownPath\(|toNativeSeparators\(|MAIN_SEPARAT
 re!(JOINED, r#"(?:filePath|\bin|\bout|\bat)\("[^"]*"\)\s*\+|\+\s*(?:dir->filePath|dir\.filePath|in|out|at)\("[^"]*"\)"#);
 re!(LOSSY, r"\.to_string_lossy\(\)|\.display\(\)|\.string\(\)");
 re!(STREAM, r"\b[io]?fstream\s+\w+\s*[({][^;]+[)}]\s*;|\b[io]fstream\s*\([^;)]+\)");
-re!(NATIVE, r"(?:\w|\))\.string\(\)");
+// What it is called on, and what follows.
+re!(NATIVE, r"([*!]?)\s*((?:\w|::|\.|->|\(\)|\[\w*\])+|\))\.string\(\)(\s*(?:\?|&&|\|\|))?");
+re!(IN_IF, r"(?:\bif \(|&& |\|\| )$");
+// Text as a path. A literal, a macro's folder and text of another type are no matter.
+re!(FROM_TEXT, r"\b(?:filesystem|fs)::path(?:\s+\w+)?\(([a-z_*][\w.:>*\[\]-]*)\)");
+re!(OTHER_TEXT, r"u8|[wW]String|[wW]str");
+re!(OPENED, r"\b[io]?fstream(?:\s+\w+)?\s*[({]\s*(\w+)\s*[,)}]|\bfopen\(\s*(\w+)\.c_str\(\)");
 re!(WINDOWS_IF, r"^\s*#\s*if.*(Q_OS_WIN|_WIN32)");
 
 /// Line (from 1) and what is wrong there.
@@ -99,6 +105,12 @@ fn parentheses(text: &str) -> &str {
     text.lines().next().unwrap_or("")
 }
 
+/// Whether the last declaration of `name` in `before` makes it a string.
+fn is_text(before: &str, name: &str) -> bool {
+    let declared = Regex::new(&format!(r"\b(string|string_view|path)\s*&?\s+&?{name}\b")).unwrap();
+    declared.captures_iter(before).last().is_some_and(|c| &c[1] != "path")
+}
+
 fn scan(path: &str, text: &str) -> Findings {
     let text = &without_conditions(text);
     let lines: Vec<&str> = text.lines().collect();
@@ -106,6 +118,9 @@ fn scan(path: &str, text: &str) -> Findings {
     let mut add = |at: usize, length: usize, why: String| {
         let first = text[..at].matches('\n').count();
         let last = first + text[at..at + length].matches('\n').count();
+        if lines[first].trim_start().starts_with("//") {
+            return;
+        }
         if !lines[first.saturating_sub(1)..=last.min(lines.len() - 1)].iter().any(|l| OK.is_match(l)) {
             found.entry(first + 1).or_insert(why);
         }
@@ -133,8 +148,28 @@ fn scan(path: &str, text: &str) -> Findings {
             add(m.start(), m.len(), "a file is opened as text, with CR LF on Windows: std::ios::binary".into());
         }
         if text.contains("std::filesystem") || text.contains("fs::") {
-            for m in NATIVE.find_iter(text) {
-                add(m.start(), m.len(), "a path's string() has \\ on Windows: generic_string()".into());
+            for c in NATIVE.captures_iter(text) {
+                let m = c.get(0).unwrap();
+                // An optional's or a pointer's: no path.
+                let tested = c.get(3).is_some() || (IN_IF.is_match(&text[..m.start()]) && text[m.end()..].starts_with(')'));
+                if c[1].is_empty() && !tested {
+                    let at = m.end() - ".string()".len();
+                    add(at, 1, "a path's string() is in Windows' code page, with \\, and can throw: UTF-8 by generic_u8string()".into());
+                }
+            }
+        }
+        // Tests use names of their own.
+        if from > 0 {
+            for c in FROM_TEXT.captures_iter(text).filter(|c| !OTHER_TEXT.is_match(&c[1])) {
+                let m = c.get(0).unwrap();
+                add(m.start(), m.len(), "text becomes a path: Windows reads it in its code page, not as UTF-8".into());
+            }
+            for c in OPENED.captures_iter(text) {
+                let name = c.get(1).or(c.get(2)).unwrap().as_str();
+                if is_text(&text[..c.get(0).unwrap().start()], name) {
+                    let m = c.get(0).unwrap();
+                    add(m.start(), m.len(), "a file is opened by a name as text: Windows reads it in its code page, not as UTF-8".into());
+                }
             }
         }
     }
@@ -248,6 +283,17 @@ mod tests {
                     std::ofstream later;\nauto a = p.string();\nauto b = p.generic_string();\n\
                     std::ifstream in(p); // windows: ok, read by line\n";
         assert_eq!(found("src/a.cpp", text), [2, 5]);
+        // Text that becomes a path, in a program and not in a test.
+        let text = "void f(const std::string& name, const fs::path& p) {\n  std::ifstream a(name, std::ios::binary);\n\
+                    \x20 std::ifstream b(p, std::ios::binary);\n  FILE* c = std::fopen(name.c_str(), \"rb\");\n\
+                    \x20 fs::path d(name);\n  auto e = fs::path(\"roms\") / fs::path(std::u8string(x));\n}\n\
+                    fs::path home(const std::string& s);\n// fs::path(name) reads it\n";
+        assert_eq!(found("src/a.cpp", text), [2, 4, 5]);
+        assert!(found("tests/a.cpp", text).is_empty());
+        // An optional string of that name.
+        let text = "using fs::path;\nif (!v.string()) return;\nf(*v.string());\nif (e.string()) g(*e.string());\n\
+                    auto s = v.string() ? *v.string() : t;\nauto n = p.filename().string();\nauto m = (a / b).string();\n";
+        assert_eq!(found("src/a.cpp", text), [6, 7]);
         // Without file system paths, string() is something else.
         assert!(found("src/b.cpp", "auto a = value.string();").is_empty());
     }

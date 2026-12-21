@@ -316,7 +316,8 @@ something new. It needs no Windows and no `release.yaml`; as a line in `checks:`
 | It finds | Instead |
 |---|---|
 | in a test: a path spelled out, or joined as text, and compared with what a program shows | the function that makes the shown form, or a comparison of paths |
-| C++: `string()` of a path | `generic_string()` |
+| C++: `string()` of a path: it has `\`, is in Windows' code page and throws at a character that one lacks | `generic_u8string()` |
+| C++, not in tests: text that becomes a path, or a file opened by it | a path made of `char8_t` text |
 | C++: a file opened without `std::ios::binary` | with it |
 | no `* text=auto eol=lf` in `.gitattributes` | add it: a checkout on Windows gets CR LF otherwise |
 

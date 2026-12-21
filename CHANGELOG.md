@@ -2,6 +2,8 @@
 
 ## [1.1.0] - work in progress
 
+- **`release winscan`** also finds, outside tests, text that becomes a path and files opened by such text: Windows reads it in its code page, not as UTF-8. `string()` of something that is no path is no longer reported.
+
 ## [1.0.0] - 2026-12-21
 
 - **`release winscan`** finds C++ and Rust code that is likely to break on Windows, in under a second and without Windows: paths spelled out in tests, native paths, files opened as text, no `eol=lf` in `.gitattributes`. Meant as a line in `checks:`. A line that is right says `// windows: ok, <why>`; `--baseline` accepts what an existing repository has.
