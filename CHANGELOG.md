@@ -1,5 +1,7 @@
 # Changelog
 
+## [1.1.0] - work in progress
+
 ## [1.0.0] - 2026-12-21
 
 - **`release winscan`** finds C++ and Rust code that is likely to break on Windows, in under a second and without Windows: paths spelled out in tests, native paths, files opened as text, no `eol=lf` in `.gitattributes`. Meant as a line in `checks:`. A line that is right says `// windows: ok, <why>`; `--baseline` accepts what an existing repository has.
