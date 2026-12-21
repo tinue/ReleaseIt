@@ -3,6 +3,8 @@
 ## [1.0.0] - work in progress
 
 - **`release winscan`** finds C++ and Rust code that is likely to break on Windows, in under a second and without Windows: paths spelled out in tests, native paths, files opened as text, no `eol=lf` in `.gitattributes`. Meant as a line in `checks:`. A line that is right says `// windows: ok, <why>`; `--baseline` accepts what an existing repository has.
+- **`release.publish: none`** releases without GitHub releases: the tag on origin is the release, the CHANGELOG has its notes. For projects installed from source; the default stays `github`.
+- **ReleaseIt itself is no longer published on GitHub**, from this version on: only tagged. `./install.sh` installs it, as before.
 
 ## [0.9.0] - 2026-12-18
 

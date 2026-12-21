@@ -31,7 +31,9 @@ pub struct Candidate {
 pub fn run(ctx: &Ctx, candidate: Option<Candidate>) -> Result<()> {
     let rc = candidate.is_some();
     let mark = candidate.is_some_and(|c| c.mark_simplified);
-    gh::require()?;
+    if ctx.cfg.publishes() {
+        gh::require()?;
+    }
     let branch = git::current_branch()?;
     git::require_release_branch(ctx, &branch, "A pre-release")?;
     let project = ctx.project();
@@ -108,11 +110,12 @@ pub fn run(ctx: &Ctx, candidate: Option<Candidate>) -> Result<()> {
 
     show_plan(ctx)?;
     let kind = if rc { "release candidate" } else { "pre-release (CHANGELOG entry stays open)" };
-    ctx.require_confirm(&format!(
-        "Push tag '{}' at {}, build, and publish a {kind}?",
-        ctx.pre_tag,
-        git::short(&git::head()?)
-    ))?;
+    let at = git::short(&git::head()?).to_string();
+    ctx.require_confirm(&if ctx.cfg.publishes() {
+        format!("Push tag '{}' at {at}, build, and publish a {kind}?", ctx.pre_tag)
+    } else {
+        format!("Push tag '{}' at {at} as a {kind}?", ctx.pre_tag)
+    })?;
 
     if mark {
         simplified::mark(ctx)?;
@@ -261,6 +264,10 @@ fn show_plan(ctx: &Ctx) -> Result<()> {
 fn build_and_publish(ctx: &Ctx, phase: Phase, commit: &str) -> Result<()> {
     if ctx.dry_run {
         println!("Done.  [dry-run] No build, nothing published.");
+        return super::post_release(ctx);
+    }
+    if !ctx.cfg.publishes() {
+        println!("Done.  Pre-release {}: tag only, not published.", ctx.pre_tag);
         return super::post_release(ctx);
     }
     let work = tempfile::tempdir()?;

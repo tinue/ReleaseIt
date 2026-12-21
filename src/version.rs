@@ -126,6 +126,12 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn minor_after_nine_is_ten() {
+        assert_eq!(bump("0.9.0", Bump::Minor).unwrap(), "0.10.0");
+        assert_eq!(bump("0.9.9", Bump::Patch).unwrap(), "0.9.10");
+    }
+
     const PBXPROJ: &str = "\
 				CURRENT_PROJECT_VERSION = 7;
 				MARKETING_VERSION = 1.8.0;

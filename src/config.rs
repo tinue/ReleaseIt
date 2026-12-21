@@ -266,6 +266,8 @@ pub enum Bump {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ReleaseCfg {
+    /// Whether a release is published on GitHub or is only its tag.
+    pub publish: Publish,
     /// Release title template; `{name}` and `{version}` are replaced.
     /// Pre-releases append " (pre-release)".
     pub title: String,
@@ -290,6 +292,7 @@ pub struct ReleaseCfg {
 impl Default for ReleaseCfg {
     fn default() -> Self {
         Self {
+            publish: Publish::Github,
             title: "{name} {version}".into(),
             notes_suffix: String::new(),
             commit_trailer: String::new(),
@@ -299,6 +302,16 @@ impl Default for ReleaseCfg {
             install: InstallCfg::default(),
         }
     }
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Publish {
+    /// A GitHub release with notes and assets.
+    Github,
+    /// Nothing: the tag on origin is the release. For a project installed
+    /// from its source.
+    None,
 }
 
 /// Installing the published build on the Mac that ran the release, from the
@@ -542,6 +555,11 @@ impl PinCfg {
 }
 
 impl Config {
+    /// Whether releases are GitHub releases, not only tags.
+    pub fn publishes(&self) -> bool {
+        self.release.publish == Publish::Github
+    }
+
     pub fn load(root: &Path) -> Result<Config> {
         let path = root.join(FILE_NAME);
         let text = std::fs::read_to_string(&path)
@@ -556,6 +574,16 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        if !self.publishes() {
+            let needs_release = [
+                ("build", !self.build.is_empty()),
+                ("release.extra_assets", !self.release.extra_assets.is_empty()),
+                ("appstore", self.appstore.is_some()),
+            ];
+            if let Some((key, _)) = needs_release.iter().find(|(_, set)| *set) {
+                anyhow::bail!("release.publish: none makes no GitHub release, which {key} needs");
+            }
+        }
         if self.version.preset == Preset::Regex && self.version.regex.is_none() {
             anyhow::bail!("version.preset: regex needs version.regex");
         }
@@ -704,6 +732,21 @@ build:
             n += 1;
         }
         assert!(n >= 4);
+    }
+
+    #[test]
+    fn unpublished_releases_have_no_assets() {
+        let base = "name: X\nversion: { preset: cargo }\n";
+        assert!(Config::parse(base).unwrap().publishes());
+        assert!(!Config::parse(&format!("{base}release: {{ publish: none }}\n")).unwrap().publishes());
+        for (extra, key) in [
+            ("release: { publish: none }\nbuild: [{ kind: commands, run: [make] }]\n", "build"),
+            ("release: { publish: none, extra_assets: [{ zip: a/, as: a.zip }] }\n", "extra_assets"),
+            ("release: { publish: none }\nappstore: { bundle_id: x, export_options: y }\n", "appstore"),
+        ] {
+            let err = Config::parse(&format!("{base}{extra}")).unwrap_err().to_string();
+            assert!(err.contains(key), "{err}");
+        }
     }
 
     #[test]

@@ -167,6 +167,7 @@ next:
 checks: []                       # shell commands run before a pre-release and in --build-only
 
 release:
+  publish: github                # github | none: a release is only its tag, see below
   title: "{name} {version}"      # pre-releases append " (pre-release)"
   notes_suffix: ""               # appended to GitHub release notes (not to the commit)
   commit_trailer: ""             # appended to the squash commit, e.g. "[skip ci]"
@@ -200,6 +201,14 @@ bumps every occurrence equal to the current version (so test targets at `1.0`
 are left alone) and resets every numeric `CURRENT_PROJECT_VERSION` (the build
 number) to `0`; `cargo` the first `^version = "…"`; `cmake`
 `set(APP_VERSION "…")`.
+
+`publish: none` makes no GitHub releases, for a project installed from its
+source (ReleaseIt itself is one). The cycle stays the same: `release` and
+`--rc` run the checks and push the `vX.Y.Z-pre` tag, `--release` squash-merges
+and pushes the tag `vX.Y.Z`, which is then the release; the CHANGELOG has the
+notes. None of these calls `gh`. `build`, `extra_assets` and `appstore` need a
+GitHub release and are refused with it, and no other project can pin such a
+one: pins read GitHub releases.
 
 `post_release` commands run from the repository root as the last thing a
 successful `release`, `release --rc` or `release --release` does, not in
