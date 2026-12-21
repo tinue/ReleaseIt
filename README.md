@@ -49,6 +49,7 @@ release pin NAME [TAG]  re-pin NAME (default: its upstream's newest release); co
 release train           several projects, in the order of their pins (release-train.yaml):
                         pre-releases; --rc, --release, --next, --local as for one project
 release train status    how the train and each of them stand
+release winscan         code that is likely to break on Windows, see below
 ```
 
 Global options: `--dry-run` prints every state-changing action instead of
@@ -297,6 +298,25 @@ xcrun notarytool store-credentials notarytool \
 
 If create-dmg fails with error -1743, grant your terminal app *Automation →
 Finder* in System Settings → Privacy & Security; `release` waits and retries.
+
+## Windows, checked on the Mac
+
+`release winscan` reads the C++ and Rust files that git knows, in the whole repository, and exits 1 when it finds
+something new. It needs no Windows and no `release.yaml`; as a line in `checks:` it stops a pre-release before CI starts.
+
+| It finds | Instead |
+|---|---|
+| in a test: a path spelled out, or joined as text, and compared with what a program shows | the function that makes the shown form, or a comparison of paths |
+| C++: `string()` of a path | `generic_string()` |
+| C++: a file opened without `std::ios::binary` | with it |
+| no `* text=auto eol=lf` in `.gitattributes` | add it: a checkout on Windows gets CR LF otherwise |
+
+It knows patterns, not the languages. A line that is right as it is says why, on it or above it:
+`// windows: ok, <why>`. Code between `#ifdef Q_OS_WIN` or `_WIN32` and its `#endif` is left out, as are `vendor/` and
+`external/`.
+
+`release winscan --baseline` accepts everything it finds now, in `.winscan-baseline`, for a repository that has much of
+it. Moved lines stay accepted; changed and new ones are reported.
 
 ## Several products in one repository
 

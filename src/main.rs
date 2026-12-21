@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Parser, Subcommand};
 use releaseit::git::Strictness;
-use releaseit::{appstore, config, ctx, modes, pins, sh, train, ui, version};
+use releaseit::{appstore, config, ctx, modes, pins, sh, train, ui, version, winscan};
 use std::path::{Path, PathBuf};
 
 /// Release cycle:
@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 ///   release train        several projects in the order of their pins (release-train.yaml):
 ///                        pre-releases; --rc, --release, --next and --local as for one
 ///   release train status how the train and each of them stand
+///   release winscan      code that is likely to break on Windows (for `checks:`)
 #[derive(Parser)]
 #[command(name = "release", disable_version_flag = true, verbatim_doc_comment)]
 #[command(group(ArgGroup::new("mode").args(["rc", "reopen", "release", "next", "build_only", "attach", "local"])))]
@@ -125,6 +126,13 @@ enum Cmd {
         /// `train:` in release.yaml names).
         #[arg(long, short = 'f', global = true, value_name = "FILE")]
         file: Option<PathBuf>,
+    },
+    /// Find C++ and Rust code that is likely to break on Windows: paths spelled out in
+    /// tests, native paths, line ends. Reads only; exits 1 when it finds something new.
+    Winscan {
+        /// Accept what there is now: write it to .winscan-baseline.
+        #[arg(long)]
+        baseline: bool,
     },
 }
 
@@ -241,6 +249,11 @@ fn real_main() -> Result<()> {
         let ui = ui::Ui { dry_run: cli.dry_run, yes: cli.yes };
         return run_train(&ui, action.as_ref(), mode, *mark_simplified, cli.check_level(), select, file.as_deref());
     }
+    // Any git repository: no release.yaml needed.
+    if let Some(Cmd::Winscan { baseline }) = cli.cmd {
+        anyhow::ensure!(!mode_flags, "release winscan takes no mode option");
+        return done(winscan::run(cli.dir.as_deref().unwrap_or(Path::new(".")), baseline)?);
+    }
     let level = cli.check_level();
     anyhow::ensure!(level == Strictness::None || cli.local, "--check and --strict go with --local");
     let root = sh::enter_repo_root(cli.dir.as_deref())?;
@@ -269,7 +282,7 @@ fn real_main() -> Result<()> {
             })?;
             return pins::repin(&ctx.ui, &ctx.root, pin, tag.as_deref()).map(|_| ());
         }
-        Some(Cmd::Train { .. }) => unreachable!("handled above"),
+        Some(Cmd::Train { .. } | Cmd::Winscan { .. }) => unreachable!("handled above"),
         None => {}
     }
     if cli.local {
