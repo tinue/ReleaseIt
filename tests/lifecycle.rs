@@ -625,7 +625,7 @@ build:
 "#,
     );
     let err = fails(&env, &["--yes"]);
-    assert!(err.contains("the release is published"), "{err}");
+    assert!(err.contains("the release stands"), "{err}");
     assert!(env.gh.state.join("v0.1.0-pre.json").exists());
 }
 
@@ -855,4 +855,45 @@ fn going_on_with_a_candidate_wants_the_simplified_tag() {
     assert_eq!(git(&env.work, &["rev-parse", "simplified"]), git(&env.work, &["rev-parse", "HEAD"]));
     git(&env.work, &["tag", "-d", "simplified"]);
     assert!(ok(&env, &["--yes", "--rc"]).contains("nothing to do"));
+}
+
+/// `publish: none`: the tags are the releases, GitHub is never asked.
+#[test]
+fn unpublished_releases_are_only_tags() {
+    let env = setup_with(
+        "name: Demo\nversion: { preset: cargo }\nchangelog: { wip_marker: WIP }\nnext: { bump: patch }\n\
+         release:\n  publish: none\n  post_release: [\"echo ran >> ../post\"]\n",
+    );
+    assert!(fails(&env, &["--yes", "--release"]).contains("still open"));
+    ok(&env, &["--dry-run"]);
+    assert_eq!(git(&env.remote, &["tag"]), "");
+
+    ok(&env, &["--yes"]);
+    assert_eq!(git(&env.remote, &["tag"]), "v0.1.0-pre");
+    assert!(ok(&env, &["--yes"]).contains("pre-released as it is"));
+
+    ok(&env, &["--yes", "--rc"]);
+    assert_eq!(git(&env.remote, &["rev-parse", "v0.1.0-pre"]), git(&env.work, &["rev-parse", "HEAD"]));
+
+    ok(&env, &["--dry-run", "--release"]);
+    assert_eq!(git(&env.remote, &["tag"]), "v0.1.0-pre");
+    ok(&env, &["--yes", "--release"]);
+    assert_eq!(git(&env.remote, &["tag"]), "v0.1.0");
+    assert_eq!(git(&env.remote, &["rev-parse", "v0.1.0"]), git(&env.remote, &["rev-parse", "main"]));
+    assert!(ok(&env, &["--yes", "--release"]).contains("is released; nothing to do"));
+    assert_eq!(fs::read_to_string(env.work.join("../post")).unwrap(), "ran\n".repeat(3));
+
+    ok(&env, &["--yes", "--next"]);
+    assert_eq!(git(&env.work, &["rev-parse", "--abbrev-ref", "HEAD"]), "dev-0.1.1");
+    assert_eq!(gh_log(&env), "");
+}
+
+#[test]
+fn an_unpublished_release_needs_its_pre_tag() {
+    let env = setup_with("name: Demo\nversion: { preset: cargo }\nrelease: { publish: none }\n");
+    let cl = env.work.join("CHANGELOG.md");
+    fs::write(&cl, fs::read_to_string(&cl).unwrap().replace("WIP", "2026-01-01")).unwrap();
+    git(&env.work, &["commit", "-qam", "date"]);
+    git(&env.work, &["push", "-q"]);
+    assert!(fails(&env, &["--yes", "--release"]).contains("origin has no tag 'v0.1.0-pre'"));
 }

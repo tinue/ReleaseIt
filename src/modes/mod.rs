@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 fn post_release(ctx: &Ctx) -> Result<()> {
     for c in &ctx.cfg.release.post_release {
         ctx.shell(c)
-            .with_context(|| format!("the release is published, but this post_release command failed: {c}"))?;
+            .with_context(|| format!("the release stands, but this post_release command failed: {c}"))?;
     }
     Ok(())
 }

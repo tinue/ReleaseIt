@@ -17,3 +17,4 @@ pub mod state;
 pub mod train;
 pub mod ui;
 pub mod version;
+pub mod winscan;

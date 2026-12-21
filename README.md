@@ -49,6 +49,7 @@ release pin NAME [TAG]  re-pin NAME (default: its upstream's newest release); co
 release train           several projects, in the order of their pins (release-train.yaml):
                         pre-releases; --rc, --release, --next, --local as for one project
 release train status    how the train and each of them stand
+release winscan         code that is likely to break on Windows, see below
 ```
 
 Global options: `--dry-run` prints every state-changing action instead of
@@ -166,6 +167,7 @@ next:
 checks: []                       # shell commands run before a pre-release and in --build-only
 
 release:
+  publish: github                # github | none: a release is only its tag, see below
   title: "{name} {version}"      # pre-releases append " (pre-release)"
   notes_suffix: ""               # appended to GitHub release notes (not to the commit)
   commit_trailer: ""             # appended to the squash commit, e.g. "[skip ci]"
@@ -199,6 +201,14 @@ bumps every occurrence equal to the current version (so test targets at `1.0`
 are left alone) and resets every numeric `CURRENT_PROJECT_VERSION` (the build
 number) to `0`; `cargo` the first `^version = "…"`; `cmake`
 `set(APP_VERSION "…")`.
+
+`publish: none` makes no GitHub releases, for a project installed from its
+source (ReleaseIt itself is one). The cycle stays the same: `release` and
+`--rc` run the checks and push the `vX.Y.Z-pre` tag, `--release` squash-merges
+and pushes the tag `vX.Y.Z`, which is then the release; the CHANGELOG has the
+notes. None of these calls `gh`. `build`, `extra_assets` and `appstore` need a
+GitHub release and are refused with it, and no other project can pin such a
+one: pins read GitHub releases.
 
 `post_release` commands run from the repository root as the last thing a
 successful `release`, `release --rc` or `release --release` does, not in
@@ -297,6 +307,25 @@ xcrun notarytool store-credentials notarytool \
 
 If create-dmg fails with error -1743, grant your terminal app *Automation →
 Finder* in System Settings → Privacy & Security; `release` waits and retries.
+
+## Windows, checked on the Mac
+
+`release winscan` reads the C++ and Rust files that git knows, in the whole repository, and exits 1 when it finds
+something new. It needs no Windows and no `release.yaml`; as a line in `checks:` it stops a pre-release before CI starts.
+
+| It finds | Instead |
+|---|---|
+| in a test: a path spelled out, or joined as text, and compared with what a program shows | the function that makes the shown form, or a comparison of paths |
+| C++: `string()` of a path | `generic_string()` |
+| C++: a file opened without `std::ios::binary` | with it |
+| no `* text=auto eol=lf` in `.gitattributes` | add it: a checkout on Windows gets CR LF otherwise |
+
+It knows patterns, not the languages. A line that is right as it is says why, on it or above it:
+`// windows: ok, <why>`. Code between `#ifdef Q_OS_WIN` or `_WIN32` and its `#endif` is left out, as are `vendor/` and
+`external/`.
+
+`release winscan --baseline` accepts everything it finds now, in `.winscan-baseline`, for a repository that has much of
+it. Moved lines stay accepted; changed and new ones are reported.
 
 ## Several products in one repository
 

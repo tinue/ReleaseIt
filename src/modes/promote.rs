@@ -8,6 +8,9 @@
 //! the pre-release was built from (its -pre tag), on main or a maintenance
 //! branch, however far that branch has moved on since.
 //!
+//! With `publish: none` there is no GitHub release: the final tag is the
+//! release, and the -pre tag is removed.
+//!
 //! Known, accepted quirk: binaries that embed a git-describe build id still
 //! show "vX.Y.Z-pre", since promotion preserves the assets.
 
@@ -21,7 +24,9 @@ use crate::state::Phase;
 use anyhow::{Context, Result, bail};
 
 pub fn run(ctx: &Ctx) -> Result<()> {
-    gh::require()?;
+    if ctx.cfg.publishes() {
+        gh::require()?;
+    }
     let branch = git::current_branch()?;
     git::require_release_branch(ctx, &branch, "--release")?;
     let project = ctx.project();
@@ -47,6 +52,10 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         );
     }
 
+    if !ctx.cfg.publishes() {
+        return run_unpublished(ctx, &branch, tags.contains_key(&ctx.pre_tag));
+    }
+
     let Some(pre) = gh::view(&ctx.pre_tag)? else {
         bail!("no GitHub pre-release '{}'. Run `release` first.", ctx.pre_tag);
     };
@@ -56,18 +65,39 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     if pre.assets.is_empty() && !ctx.cfg.build.is_empty() {
         bail!("'{}' has no assets attached. Something went wrong building it.", ctx.pre_tag);
     }
-    let pre_assets = pre.assets.len();
+    let promote = format!("Promote {} ({} assets) to {} and publish it", ctx.pre_tag, pre.assets.len(), ctx.tag);
     crate::pins::guard(&ctx.root, &ctx.cfg.pins, true)?;
 
     if phase == Phase::Promoting {
         check_final_tag(ctx)?;
         ctx.require_confirm(&format!("Tag {} is there, its release is not finished. Publish {} as {}?", ctx.tag, ctx.pre_tag, ctx.tag))?;
     } else if ctx.cfg.branching == Branching::Trunk {
-        tag_pre_release_commit(ctx, pre_assets)?;
+        tag_pre_release_commit(ctx, &promote)?;
     } else {
-        squash_merge_and_tag(ctx, &branch, pre_assets)?;
+        squash_merge_and_tag(ctx, &branch, &promote)?;
     }
     retarget_and_verify(ctx, &pre)
+}
+
+/// `publish: none`: the final tag is the release.
+fn run_unpublished(ctx: &Ctx, branch: &str, has_pre_tag: bool) -> Result<()> {
+    if !has_pre_tag {
+        bail!("origin has no tag '{}'. Run `release` first.", ctx.pre_tag);
+    }
+    crate::pins::guard(&ctx.root, &ctx.cfg.pins, true)?;
+    let promote = format!("Promote {} to {}", ctx.pre_tag, ctx.tag);
+    if ctx.cfg.branching == Branching::Trunk {
+        tag_pre_release_commit(ctx, &promote)?;
+    } else {
+        squash_merge_and_tag(ctx, branch, &promote)?;
+    }
+    remove_pre_tag(ctx);
+    if ctx.dry_run {
+        println!("Done.  [dry-run] No changes made.");
+    } else {
+        println!("Done.  Release {}: tag only, not published.", ctx.tag);
+    }
+    super::post_release(ctx)
 }
 
 /// Origin's -pre tag, which may have moved.
@@ -76,13 +106,13 @@ fn fetch_pre_tag(ctx: &Ctx) -> Result<()> {
 }
 
 /// Trunk: tag the commit the -pre tag points at; nothing is merged.
-fn tag_pre_release_commit(ctx: &Ctx, pre_assets: usize) -> Result<()> {
+fn tag_pre_release_commit(ctx: &Ctx, promote: &str) -> Result<()> {
     fetch_pre_tag(ctx)?;
     let commit = sh::capture("git", &["rev-parse", &format!("{}^{{commit}}", ctx.pre_tag)])
         .with_context(|| format!("no tag '{}' to promote", ctx.pre_tag))?;
     ctx.require_confirm(&format!(
-        "Promote {} ({pre_assets} assets) to {}: tag {} (the pre-release's commit), publish?",
-        ctx.pre_tag, ctx.tag, git::short(&commit)
+        "{promote}: tag {} (the pre-release's commit)?",
+        git::short(&commit)
     ))?;
     println!("Tagging {} on {}…", ctx.tag, git::short(&commit));
     tag_and_push(ctx, &commit)
@@ -115,11 +145,11 @@ fn check_final_tag(ctx: &Ctx) -> Result<()> {
 }
 
 /// Dev branches: squash-merge the branch into main and tag that commit.
-fn squash_merge_and_tag(ctx: &Ctx, branch: &str, pre_assets: usize) -> Result<()> {
+fn squash_merge_and_tag(ctx: &Ctx, branch: &str, promote: &str) -> Result<()> {
     require_built_tree(ctx, branch)?;
     ctx.require_confirm(&format!(
-        "Promote {} ({pre_assets} assets) to {}: squash-merge '{branch}' into {}, tag, publish?",
-        ctx.pre_tag, ctx.tag, ctx.cfg.main_branch
+        "{promote}: squash-merge '{branch}' into {} and tag it?",
+        ctx.cfg.main_branch
     ))?;
 
     let notes = ctx.notes()?;

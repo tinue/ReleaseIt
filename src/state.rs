@@ -14,7 +14,7 @@ use std::path::Path;
 /// The state of a project's current version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
-    /// Its final tag and its final GitHub release exist.
+    /// Its final tag and, unless `publish: none`, its final GitHub release exist.
     Released,
     /// Its final tag exists, its final GitHub release does not: a `--release`
     /// that was interrupted.
@@ -89,7 +89,8 @@ impl Project<'_> {
     pub fn phase(&self, tags: &Tags) -> Result<Phase> {
         let tag = self.tag(&self.version()?);
         if tags.contains_key(&tag) {
-            let done = gh::view_in(self.root, &tag)?.is_some_and(|r| !r.is_prerelease && !r.is_draft);
+            let done = !self.cfg.publishes()
+                || gh::view_in(self.root, &tag)?.is_some_and(|r| !r.is_prerelease && !r.is_draft);
             return Ok(if done { Phase::Released } else { Phase::Promoting });
         }
         Ok(if self.notes()?.is_empty() { Phase::Empty } else { Phase::Open })
@@ -107,6 +108,9 @@ impl Project<'_> {
         match self.files_since(commit)? {
             Some(files) if files.is_empty() => {}
             changed => return Ok(Pre::Outdated(changed)),
+        }
+        if !self.cfg.publishes() {
+            return Ok(Pre::Finished(commit.clone())); // the tag is all there is
         }
         let built = gh::view_in(self.root, &tag)?.filter(|r| r.is_prerelease).and_then(|r| r.built_commit());
         let commit = commit.clone();

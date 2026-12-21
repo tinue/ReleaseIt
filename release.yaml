@@ -1,6 +1,6 @@
 # ReleaseIt releases itself the same way: `release`, `release --rc`, ...
-# No binaries are published (install from source with ./install.sh); the
-# GitHub release carries the notes and the source archive.
+# Nothing is published on GitHub: a release is its tag vX.Y.Z and its CHANGELOG
+# entry. Install from source with ./install.sh.
 name: ReleaseIt
 
 version:
@@ -17,6 +17,7 @@ checks:
 # The `release` on PATH is the one just released: ReleaseIt publishes no
 # binaries, so nothing else would replace ~/Applications/release.
 release:
+  publish: none
   post_release: ["./install.sh"]
 
 # `release --local`: this checkout's release and renew-certs into ~/Applications.
