@@ -494,8 +494,8 @@ fn a_released_member_needs_a_version_for_a_new_upstream() {
     assert!(out.contains("Pre-released: down v0.1.1-pre. Skipped: up (pre-release up-v0.1.1-pre is current)"), "{out}");
 }
 
-/// Committed after the release, `--next` forgotten: an error, and after
-/// `--next` it says how to bring the commits over.
+/// Committed after the release, `--next` forgotten: an error, and `--next`
+/// brings the commits over.
 #[test]
 fn work_after_a_release_is_not_left_out_silently() {
     let w = World::new();
@@ -505,17 +505,51 @@ fn work_after_a_release_is_not_left_out_silently() {
     fs::write(up.join("late.txt"), "x").unwrap();
     git(&up, &["add", "."]);
     git(&up, &["commit", "-q", "-m", "late"]);
+    git(&up, &["commit", "-q", "--allow-empty", "-m", "build again"]);
     git(&up, &["push", "-q"]);
+    // Not committed yet: on top of the picked commits again afterwards.
+    fs::write(up.join("late.txt"), "y").unwrap();
+    git(&up, &["stash", "-q"]);
     let err = w.train_fails(&down, &["--yes", "train"]);
+    git(&up, &["stash", "pop", "-q"]);
     assert!(err.contains("up: 0.1.0 is released, but 1 file(s) changed since"), "{err}");
     let out = w.ok(&up, &["--yes", "--next"]);
-    let range = out.split("git cherry-pick ").nth(1).expect("cherry-pick").lines().next().unwrap().to_string();
-    git(&up, &["cherry-pick", &range]);
-    assert!(up.join("late.txt").exists());
+    assert!(!out.contains("Warning"), "{out}");
+    assert_eq!(git(&up, &["log", "-2", "--format=%s", "origin/dev-0.1.1"]), "build again\nlate");
+    assert_eq!(git(&up, &["show", "origin/dev-0.1.1:late.txt"]), "x");
+    assert_eq!(fs::read_to_string(up.join("late.txt")).unwrap(), "y");
+    // The late commits are still to be simplified.
+    assert_eq!(git(&up, &["rev-parse", "simplified"]), git(&up, &["rev-parse", "HEAD~2"]));
     // Another checkout of the old branch is behind.
-    git(&up, &["push", "-q"]);
+    git(&up, &["checkout", "-q", "--", "."]);
     git(&up, &["checkout", "-q", "dev-0.1.0"]);
     assert!(w.train_fails(&down, &["--yes", "train"]).contains("but origin has dev-0.1.1 already"));
+}
+
+/// Late commits that conflict with the new branch: all of them stay behind,
+/// the version is started anyway, and the command is named.
+#[test]
+fn late_commits_that_conflict_are_left_to_the_user() {
+    let w = World::new();
+    let (up, down) = pre_train(&w);
+    w.train_ok(&down, &["--yes", "train", "--rc"]);
+    w.train_ok(&down, &["--yes", "train", "--release"]);
+    fs::write(up.join("late.txt"), "x").unwrap();
+    git(&up, &["add", "."]);
+    git(&up, &["commit", "-q", "-m", "late"]);
+    // A section by hand, where `--next` inserts its own.
+    let text = fs::read_to_string(up.join("CHANGELOG.md")).unwrap();
+    let (title, rest) = text.split_once('\n').unwrap();
+    fs::write(up.join("CHANGELOG.md"), format!("{title}\n\n## [0.2.0] - by hand\n{rest}")).unwrap();
+    git(&up, &["commit", "-q", "-am", "section by hand"]);
+    git(&up, &["push", "-q"]);
+    let out = w.ok(&up, &["--yes", "--next"]);
+    let range = out.split("Bring them over:  git cherry-pick ").nth(1).expect("cherry-pick").lines().next().unwrap();
+    assert_eq!(git(&up, &["rev-list", "--count", range]), "2");
+    assert_eq!(git(&up, &["status", "--porcelain"]), "");
+    assert!(!up.join("late.txt").exists());
+    assert_eq!(git(&up, &["rev-parse", "HEAD"]), git(&up, &["rev-parse", "origin/dev-0.1.1"]));
+    assert_eq!(git(&up, &["rev-parse", "HEAD"]), git(&up, &["rev-parse", "simplified"]));
 }
 
 /// The same train file is found from everywhere: above, from a product
@@ -1229,10 +1263,10 @@ fn status_of_a_released_train() {
     let out = String::from_utf8(out.stdout).unwrap();
     assert!(out.contains("NOT OK: 0.1.0 is released, but 1 file changed since on 'dev-0.1.0': release --next"), "{out}");
     assert!(out.contains("Train NOT OK: `release train` would not start:") && out.contains("\ndown 0.1.0"), "{out}");
-    // One product's own --next, outside the train.
+    // One product's own --next, outside the train; it brings late.txt over.
     w.ok(&up, &["--yes", "--next"]);
     let out = w.ok(&up, &["status"]);
-    assert!(out.contains("nothing in it yet (last release up-v0.1.0)") && out.contains("ok: 0.1.1 is in progress on 'dev-0.1.1'"), "{out}");
+    assert!(out.contains("no release notes yet, but 1 commit(s) (last release up-v0.1.0)") && out.contains("ok: 0.1.1 is in progress on 'dev-0.1.1'"), "{out}");
     w.ok(&base, &["train", "status"]);
 
     assert!(w.fails(&base, &["train", "--from", "up", "status"]).contains("shows the whole train"));
