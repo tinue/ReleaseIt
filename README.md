@@ -121,8 +121,10 @@ exits 0. What counts is origin, the GitHub release and the CHANGELOG:
    `dev-<next>` (default bump per config), bump the version file, run
    `after_bump`, insert a new `## [<next>] - <wip_marker>` section, commit,
    push, and move the local tag `simplified` there: the squash-merge left the
-   old one outside the new branch's history. Commits made on the old branch after the release are not on the new
-   one; `--next` names the `git cherry-pick` that brings them over. Without
+   old one outside the new branch's history. Commits made on the old branch after the release (`--next` was
+   forgotten) are cherry-picked onto the new one and pushed with it. If that
+   fails (a conflict, a merge commit), none of them is, and `--next` names the
+   `git cherry-pick` to run by hand. Without
    `--version`, a version that is started already is left alone.
    If the checkout is listed in `~/Development/1-ProjectList/repositories.yaml`
    (`dir=` relative to `~/Development`), its `branch=` there is set to the new
@@ -316,7 +318,8 @@ something new. It needs no Windows and no `release.yaml`; as a line in `checks:`
 | It finds | Instead |
 |---|---|
 | in a test: a path spelled out, or joined as text, and compared with what a program shows | the function that makes the shown form, or a comparison of paths |
-| C++: `string()` of a path | `generic_string()` |
+| C++: `string()` of a path: it has `\`, is in Windows' code page and throws at a character that one lacks | `generic_u8string()` |
+| C++, not in tests: text that becomes a path, or a file opened by it | a path made of `char8_t` text |
 | C++: a file opened without `std::ios::binary` | with it |
 | no `* text=auto eol=lf` in `.gitattributes` | add it: a checkout on Windows gets CR LF otherwise |
 

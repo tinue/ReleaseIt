@@ -6,7 +6,9 @@
 //! maintenance branch it runs on.
 //!
 //! The tag `simplified` moves to the new version's start: the squash-merge
-//! left the old one outside the new branch's history.
+//! left the old one outside the new branch's history. Commits made on the old
+//! branch after the release (`--next` was forgotten) are cherry-picked onto the
+//! new one.
 
 use crate::changelog;
 use crate::config::Branching;
@@ -61,8 +63,10 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
     ctx.run("git", &["checkout", "-b", &branch])?;
 
     commit_bump(ctx, &vf, &current, &next, &bump_subject(None, &next))?;
-    ctx.run("git", &["push", "-u", "origin", &branch])?;
+    // Before the late commits: those are still to be simplified.
     simplified::mark(ctx)?;
+    let not_picked = left_behind.filter(|range| !bring_over(ctx, range));
+    ctx.run("git", &["push", "-u", "origin", &branch])?;
     project_list::record_branch(ctx, &ctx.root, &branch);
 
     if ctx.dry_run {
@@ -75,10 +79,28 @@ pub fn run(ctx: &Ctx, version_override: Option<&str>) -> Result<()> {
             ctx.cfg.changelog.wip_marker
         );
     }
-    if let Some(range) = left_behind {
-        println!("Warning: commits made after the release are not on {branch}. Bring them over:  git cherry-pick {range}");
+    if let Some(range) = not_picked {
+        println!(
+            "Warning: commits made after the release could not be cherry-picked and are not on {branch}. \
+             Bring them over:  git cherry-pick {range}"
+        );
     }
     Ok(())
+}
+
+/// Cherry-pick `range` onto the new branch, all of it or nothing: whether it
+/// worked. A conflict or a merge commit is for a person to resolve, and no
+/// reason to leave the new branch half started.
+fn bring_over(ctx: &Ctx, range: &str) -> bool {
+    println!("Bringing over the commits made after the release ({range})…");
+    // Empty commits are made on purpose, to build again: they do not stop it.
+    let Err(e) = ctx.run("git", &["cherry-pick", "--keep-redundant-commits", range]) else {
+        return true;
+    };
+    eprintln!("{e}; undoing the cherry-pick.");
+    // Fails when git refused before it picked anything: nothing to undo then.
+    sh::succeeds("git", &["cherry-pick", "--abort"]);
+    false
 }
 
 /// The commits on this branch after the state that was released, which a new
