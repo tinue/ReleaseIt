@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.1.0] - work in progress
+## [1.1.0] - 2026-12-23
 
 - **`release --next` brings over commits made after the release** (`--next` was forgotten): it cherry-picks them onto the new branch instead of only naming the command. If that fails, such as on a conflict, none is picked and it names the command as before.
 - **`release winscan`** also finds, outside tests, text that becomes a path and files opened by such text: Windows reads it in its code page, not as UTF-8. `string()` of something that is no path is no longer reported.
